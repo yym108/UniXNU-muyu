@@ -22,6 +22,7 @@ extern "C" {
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" bool uke_platform_sleep_ready(void) __attribute__((weak_import));
 extern "C" bool uke_sleep_power_is_blanked(void) __attribute__((weak_import));
+extern "C" bool uke_sleep_wake_idle_display(void) __attribute__((weak_import));
 extern "C" void uke_sleep_request_power_button(void) __attribute__((weak_import));
 extern "C" void uke_sleep_cancel_power_button(void) __attribute__((weak_import));
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
@@ -252,7 +253,7 @@ void buttonsThread(void *, wait_result_t) {
             hidReport &= ~2u;
             powerHeld = false;
             powerForwarded = false;
-        } else if (sleepCapable) {
+        } else if (sleepCapable || rawPower) {
             if (rawPower) {
                 if (!powerHeld) {
                     if (uke_sleep_power_is_blanked && uke_sleep_power_is_blanked() && uke_sleep_cancel_power_button) {
@@ -262,7 +263,11 @@ void buttonsThread(void *, wait_result_t) {
                     } else if (ms < __atomic_load_n(&gWakeSuppressUntilMs, __ATOMIC_ACQUIRE)) {
                         __atomic_store_n(&gIgnorePowerUntilRelease, true, __ATOMIC_RELEASE);
                         hidReport &= ~2u;
-                    } else if (rawVol) {
+                    } else if (!rawVol && uke_sleep_wake_idle_display && uke_sleep_wake_idle_display()) {
+                        // Own this press even if the first fresh swap arrives before key-up.
+                        __atomic_store_n(&gIgnorePowerUntilRelease, true, __ATOMIC_RELEASE);
+                        hidReport &= ~2u;
+                    } else if (rawVol || !sleepCapable) {
                         powerHeld = true;
                         powerForwarded = true;
                     } else {

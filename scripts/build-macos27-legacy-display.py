@@ -77,9 +77,15 @@ PROTOTYPES = abi['prototypes']
 by_slot = {slot: name for name, slot in abi['methods'].items()}
 PURE_TARGET = int(abi['pure_target'], 16) if 'pure_target' in abi else slots[214][0]
 pure = {i for i, (t, _) in enumerate(slots) if t == PURE_TARGET}
+# Both slots are overridden. The qualified family cleanup still needs its original address.
+cleanup = '__ZN25IOMobileFramebufferLegacy25clear_up_swap_queue_gatedEv'
+require(by_slot.get(470) == 'are_timings_enabled' and 470 in pure and
+        by_slot.get(471) == 'clear_up_swap_queue_gated' and 471 not in pure and
+        abi['bindings'].get(cleanup) == hex(slots[471][0]), 'Invalid 26C5035r timing/cleanup slots or stale fixture')
 renames = []
 for base, (name, suffix) in abi['names'].items():
-    mangled = f'_ZN25IOMobileFramebufferLegacy{len(name)}{name}{suffix}'
+    cv = 'K' if PROTOTYPES.get(base, '').endswith(' const') else ''
+    mangled = f'_ZN{cv}25IOMobileFramebufferLegacy{len(name)}{name}{suffix}'
     slot = abi['methods'].get(base) or int(base[len('opaque'):])
     require(discriminator(mangled) == slots[slot][1], f'Reviewed name {name} has the diversity of slot {slot}')
     renames.append(f'#define {base} {name}\n')
@@ -106,7 +112,7 @@ static constexpr unsigned kLegacyVsyncClients={D['vsync_clients']};
 static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},kRequestMasks={R['masks']},kRequestOptions={R['options']},kRequestDims={R['dims']},kRequestSurfaces={R['surfaces']},kRequestNext={R['next']};
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
-#define NATIVE_LEGACY_CANCEL_SWAPS 1
+#define NATIVE_LEGACY_CLEAR_SWAP_QUEUE 1
 {PROTECTION_DEFINE}{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
@@ -266,6 +272,9 @@ for i, (name, _) in enumerate(compiled):
         native.append(i)
 require(pure <= set(owned), 'Every original abstract slot is implemented by the owned backend')
 undefined = {n for n, _, k in symbols if k == 1 and 'IOMobileFramebufferLegacy' in n}
+require(compiled[470][0] == '__ZNK19NativeLegacyDisplay19are_timings_enabledEv' and
+        compiled[471][0] == '__ZN19NativeLegacyDisplay25clear_up_swap_queue_gatedEv',
+        'Expected distinct timing query and queue cleanup overrides')
 require(undefined <= set(bindings), 'Every original-class import is bound: ' + ', '.join(sorted(undefined - set(bindings))))
 
 asm = OUT / 'original-bindings.S'

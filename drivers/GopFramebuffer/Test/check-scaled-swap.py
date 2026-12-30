@@ -37,7 +37,7 @@ validate_method = extract_method('    bool validateSwap(', '    // The original 
 stage_method = extract_method('    void tryStageNext() {', '    void armLatchTimer(')
 kick_method = extract_method('    void kickOnce() {', '    // The GPU client reported')
 retire_en_method = extract_method('    bool retirementEnabled(', '    bool retireSwap(')
-finish_method = extract_method('    void finishTransfer(', '#if defined(NATIVE_LEGACY_CANCEL_SWAPS)')
+finish_method = extract_method('    void finishTransfer(', '#if defined(NATIVE_LEGACY_CLEAR_SWAP_QUEUE)')
 
 # Strip arm64-only inline asm (cntpct_el0 / dsb sy) for portable host execution.
 kick_host = (

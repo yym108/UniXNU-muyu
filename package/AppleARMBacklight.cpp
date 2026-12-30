@@ -100,6 +100,12 @@ uint32_t gWakeFlips, gWakeLatches;
 uint32_t gSleepSavedLevel;
 uint32_t gLidSavedLevel;
 
+extern "C" void uke_backlight_arm_wake_gate(void) {
+    __atomic_store_n(&gWakeFlips, native_legacy_swapstat ? native_legacy_swapstat[9] : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gWakeLatches, native_legacy_swapstat ? native_legacy_swapstat[10] : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gWakeAt, mach_absolute_time(), __ATOMIC_RELEASE);
+}
+
 bool deferWakeBrightness(IOTimerEventSource *timer) {
     if (__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) return true;
@@ -998,9 +1004,7 @@ extern "C" void uke_backlight_lid(bool closed) {
     if (!asleep && !wakeGate) {
         // Arm the wake gate on lid-open as well so WindowServer presents fresh
         // frames before KTZ8866 turns on, avoiding purple/blue static lines.
-        __atomic_store_n(&gWakeFlips, native_legacy_swapstat ? native_legacy_swapstat[9] : 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&gWakeLatches, native_legacy_swapstat ? native_legacy_swapstat[10] : 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&gWakeAt, mach_absolute_time(), __ATOMIC_RELEASE);
+        uke_backlight_arm_wake_gate();
         if (saved) owner->setBrightnessGoal(saved, 0);
         if (IOTimerEventSource *timer = __atomic_load_n(&gSleepRequestTimer, __ATOMIC_ACQUIRE))
             timer->setTimeoutUS(1);
@@ -1035,9 +1039,7 @@ extern "C" void uke_backlight_power_unblank(void) {
     if (!owner || __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) return;
     const bool wasAsleep = __atomic_exchange_n(&gSystemAsleep, false, __ATOMIC_ACQ_REL);
     if (wasAsleep) {
-        __atomic_store_n(&gWakeFlips, native_legacy_swapstat ? native_legacy_swapstat[9] : 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&gWakeLatches, native_legacy_swapstat ? native_legacy_swapstat[10] : 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&gWakeAt, mach_absolute_time(), __ATOMIC_RELEASE);
+        uke_backlight_arm_wake_gate();
     } else {
         __atomic_store_n(&gWakeAt, 0u, __ATOMIC_RELEASE);
     }
@@ -1071,9 +1073,7 @@ extern "C" void uke_sleep_backlight(unsigned message) {
     case kIOMessageSystemWillPowerOn:
     case kIOMessageSystemHasPoweredOn: {
         if (!__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE)) return;
-        __atomic_store_n(&gWakeFlips, native_legacy_swapstat ? native_legacy_swapstat[9] : 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&gWakeLatches, native_legacy_swapstat ? native_legacy_swapstat[10] : 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&gWakeAt, mach_absolute_time(), __ATOMIC_RELEASE);
+        uke_backlight_arm_wake_gate();
         __atomic_store_n(&gSystemAsleep, false, __ATOMIC_RELEASE);
         uint32_t saved = __atomic_exchange_n(&gSleepSavedLevel, 0u, __ATOMIC_ACQ_REL);
         if (!saved && !__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE))

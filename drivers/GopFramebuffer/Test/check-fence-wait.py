@@ -16,7 +16,7 @@ for start, end, keep in [('    bool autoDfpsEnabled()', '    // Pure-VFP', ''),
                          ('    bool gpuWrote(', '    static void fenceFired(', ''),
                          ('    void fenceTick(', '    void flipStagedNow()', ''),
                          ('    void pollBootLatch()', '    void latchTick()', ''),
-                         ('    bool cancelSwapsAfterTimeout()', '\n    }\n#endif', '\n    }')]:
+                         ('    bool are_timings_enabled()', '\n    }\n#endif', '\n    }')]:
     at = text.index(start)
     methods.append(text[at:text.index(end, at)].replace(' override', '') + keep)
 
@@ -107,6 +107,9 @@ static void PE_parse_boot_argn(const char *name, unsigned *v, size_t) {
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns; }
 static void native_legacy_vsync_observed(unsigned event, unsigned hz) { assert(event == 5 && hz == 120); }
 struct IOMobileFramebufferLegacy {
+    unsigned cleanups = 0;
+    virtual bool are_timings_enabled() const = 0;
+    virtual void clear_up_swap_queue_gated() { ++cleanups; }
     bool getRefreshAttributes(uint64_t *, bool) { return true; }
 };
 struct Display : IOMobileFramebufferLegacy {
@@ -257,11 +260,18 @@ int main() {
     boot.pollBootLatch();
     assert(!boot.bootLatchBackend && !boot.timer.delay && polls == 3);
 
-    // Cancellation clears both fence targets and resets pending state.
+    // Repeated slot 470 queries must leave a pending swap intact until slot 471.
     query(true, 150, 149); assert(!d.gpuWrote(&b) && d.fenceTarget == 150);
     d.validated[0] = &b; d.gpuRequest = &b; d.transferred = true; d.gpuRetired = true;
     d.bootLatchBackend = &backend;
-    assert(d.cancelSwapsAfterTimeout() && !d.timer.delay && !d.fenceFor && !d.fenceCaptured && !d.fenceTarget1);
+    const IOMobileFramebufferLegacy &display = d;
+    d.latchRequest = &a; d.pendingSlot = 2;
+    assert(!display.are_timings_enabled() && !display.are_timings_enabled());
+    assert(!d.cleanups && !native_legacy_swap_timeouts && d.timer.delay && d.fenceFor == &b && d.fenceTarget == 150);
+    assert(d.latchRequest == &a && d.pendingSlot == 2 && d.validated[0] == &b && d.gpuRequest == &b && d.transferred);
+    d.clear_up_swap_queue_gated();
+    assert(d.cleanups == 1 && native_legacy_swap_timeouts == 1 && !d.latchRequest && d.pendingSlot == -1);
+    assert(!d.timer.delay && !d.fenceFor && !d.fenceCaptured && !d.fenceTarget1);
     assert(!d.bootLatchBackend);
     assert(!d.validated[0] && !d.gpuRequest && !d.transferred && !d.gpuRetired && !d.traceGpuComplete);
 
@@ -270,7 +280,7 @@ int main() {
     query(true, 170, 169); assert(!d.gpuWrote(&a));
     query(true, 171, 170); assert(d.gpuWrote(&a));
     queryLegacy = nullptr; assert(d.gpuWrote(&b) && !d.traceGpuComplete && lastReason == 0);
-    std::puts("PASS: actual display methods (single-ring, dual-ring both_rings_fences, cancellation, CPU-only fallback)");
+    std::puts("PASS: actual display methods (single-ring, dual-ring both_rings_fences, timing query, queue cleanup, CPU-only fallback)");
 }
 '''
 

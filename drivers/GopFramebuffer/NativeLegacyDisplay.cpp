@@ -406,7 +406,7 @@ static void noteSurface(OSObject *surface,IOMemoryDescriptor *memory)
 extern "C" void native_legacy_gpu_fallback_observed(int status);
 // Swaps retired when the GPU client took the frame (before its copy finished), and copies that then failed after such a retirement.
 extern "C" {volatile uint64_t native_legacy_early_retires,native_legacy_early_failures;}
-// Swaps the family gave up on after waiting 5 s for them (cancelSwapsAfterTimeout).
+// Family queue cleanups, including swap timeouts.
 extern "C" {volatile uint64_t native_legacy_swap_timeouts;}
 // Display refresh tick (boot-arg vsync=<Hz>, 0 or absent: off). The original family sends the compositor's vsync message (type 5)
 // through native_legacy_vsync_notify, the unchanged original sender, but only a platform subclass calls it from the panel's vblank and
@@ -661,7 +661,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // M4.8 Component A: 3-stage direct-scanout pipeline (Stage 1 shownSlot, Stage 2 pendingSlot/latchRequest,
     // Stage 3 stagedSlot/stagedRequest pre-mapped, pre-fenced, and pre-digested in parallel with Stage 2 latch wait).
     struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };
-    Taken takenSwaps[8];   // no initializer: zero-allocated by IOKit, cleared in startDirect/cancelSwapsAfterTimeout/stop
+    Taken takenSwaps[8];   // no initializer: zero-allocated by IOKit, cleared in startDirect/queue cleanup/stop
     uint64_t takeSeq=0;
     uint64_t take(const OriginalLegacySwapRequest *request) {
         for(const Taken &t:takenSwaps)if(t.request==request)return t.seq;
@@ -2945,12 +2945,14 @@ public:
         transferred=false;
         kickSwapQueue();
     }
-#if defined(NATIVE_LEGACY_CANCEL_SWAPS) && NATIVE_LEGACY_CANCEL_SWAPS
-    // swap_wait_gated gives up on a swap that has not completed in 5 s ("CommandWake didn't happen even after 5 seconds ... cancelling
-    // swaps") and calls this first, then cancels its own queue. Forget the swaps this class tracks: a GPU copy that ends later finds no
-    // request (finishGpuSwap), a request the family cancelled is no longer its queue's head, so nothing completes twice and the next
-    // frame is not held behind the cancelled one. The family only logs the result; the slot used to be a guard that panicked.
-    bool cancelSwapsAfterTimeout() override {
+#if defined(NATIVE_LEGACY_CLEAR_SWAP_QUEUE) && NATIVE_LEGACY_CLEAR_SWAP_QUEUE
+    // Slot 470 is a query, including while swaps are pending. As on the VM
+    // display, report no timing generator so the family skips its dummy swap.
+    bool are_timings_enabled() const override {return false;}
+
+    // Slot 471: forget owned requests before the family releases its queue.
+    // A late GPU completion must no longer find a request to retire.
+    void clear_up_swap_queue_gated() override {
         native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
         disarmFenceWatch();
         if(fenceTimer)fenceTimer->cancelTimeout();
@@ -2968,13 +2970,7 @@ public:
         hasBackendLayout=false;
         for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
         gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;timedKickDeferred=false;
-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-        // macOS names this slot are_timings_enabled: disp_has_no_clients_gated reprograms the display with a dummy swap when it is
-        // true. The virtual-machine display answers false, as a display with no timing generator does.
-        return false;
-#else
-        return true;
-#endif
+        IOMobileFramebufferLegacy::clear_up_swap_queue_gated();
     }
 #endif
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
