@@ -38,6 +38,13 @@ extern "C" volatile int uke_shutdown_howto __attribute__((weak_import));
 namespace {
 bool gStarted, gRegistered, gPsciStarted, gHaltEntered, gShutdownFallbackArmed;
 bool gPowerWake, gLidWake, gSleepActive, gPowerSleepRequested, gPowerCancelWake;
+bool gWifiSleepRequested;
+
+// A cancelled idle sleep can precede CPU capability loss. Only pair a
+// network resume with an actual suspend, including duplicate PM messages.
+void resumeWifiIfSuspended() {
+    if (__atomic_exchange_n(&gWifiSleepRequested, false, __ATOMIC_ACQ_REL)) uke_wifi_net_resume();
+}
 bool gPsciHasOff, gPsciHasReset, gPsciHasReset2_32, gPsciHasReset2_64;
 unsigned int gShutdownFallbackType;
 uint32_t gWakeIntid;
@@ -189,6 +196,7 @@ IOReturn capabilityChange(void *, void *, UInt32 message, IOService *, void *mes
     const bool fromCpu = (p->fromCapabilities & kIOPMSystemCapabilityCPU) != 0;
     const bool toCpu = (p->toCapabilities & kIOPMSystemCapabilityCPU) != 0;
     if ((p->changeFlags & kIOPMSystemCapabilityWillChange) && fromCpu && !toCpu) {
+        if (__atomic_exchange_n(&gWifiSleepRequested, true, __ATOMIC_ACQ_REL)) return kIOReturnSuccess;
         IOLog("UKE SLEEP: cap %x->%x stopping Wi-Fi radio for deep sleep\n",
               p->fromCapabilities, p->toCapabilities);
         uke_wifi_net_sleep();
@@ -219,7 +227,7 @@ IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_
         __atomic_store_n(&gPowerSleepRequested, false, __ATOMIC_RELEASE);
         __atomic_store_n(&gPowerCancelWake, false, __ATOMIC_RELEASE);
         uke_sleep_backlight(message);
-        uke_wifi_net_resume();
+        resumeWifiIfSuspended();
         break;
     case kIOMessageSystemWillPowerOn: {
         IOPMrootDomain *root = IOService::getPMRootDomain();
@@ -254,7 +262,7 @@ IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_
         uke_wifi_sleep_resume();
         uke_wifi_wpss_resume();
         uke_wifi_ahb_wake();
-        uke_wifi_net_resume();
+        resumeWifiIfSuspended();
         break;
     }
     default:

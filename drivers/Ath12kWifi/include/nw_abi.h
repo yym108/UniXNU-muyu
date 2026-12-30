@@ -55,7 +55,7 @@ struct nw_bss_info {
 };
 enum { NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_STA_KEYS, NW_STA_UP };
 enum { NW_RES_OK = 0, NW_RES_NOT_FOUND = 1, NW_RES_TIMEOUT = 2, NW_RES_REJECTED = 3, NW_RES_BAD_KEY = 4, NW_RES_UNSUPPORTED = 5, NW_RES_FAILED = 6 };
-struct nw_wifi_status { uint32_t state; int32_t result; uint8_t bssid[6]; uint8_t ssid_len; uint8_t ssid[32]; uint32_t freq_mhz; int8_t signal_dbm; uint8_t mac[6]; uint32_t channels, tx_rate_100kbps; };
+struct nw_wifi_status { uint32_t state; int32_t result; uint8_t bssid[6]; uint8_t ssid_len; uint8_t ssid[32]; uint32_t freq_mhz; int8_t signal_dbm; uint8_t mac[6]; uint32_t channels, tx_rate_100kbps, generation; };
 enum {
   NW_CSUM_RX_VALID = 1u << 0,
   NW_CSUM_TX_TCP4  = 1u << 1,
@@ -73,6 +73,8 @@ struct nw_wifi_events {
   void (*rx_packet)(void *context, size_t length, nw_packet_reader reader); /* synchronous borrowed fragments */
   void (*link_update)(const struct nw_wifi_status *status); /* cached peer signal changed */
   void (*rx_packet_ex)(void *context, size_t length, nw_packet_reader reader, uint32_t csum_flags); /* optional: with HW RX checksum status */
+  int (*interface_ready)(void);                      /* native RX/TX attached */
+  void (*power_done)(int enabled);                   /* successfully applied current request */
 };
 void nw_wifi_set_events(const struct nw_wifi_events *ev);
 int nw_wifi_scan(const uint8_t *ssid, size_t len);                       /* ssid may be NULL (all networks) */
@@ -89,6 +91,8 @@ int nw_wifi_teardown_pending(void);                 /* nonzero while a queued di
 void nw_wifi_power(int enabled);
 int nw_wifi_power_pending(void);                  /* 1 while a queued radio on/off has not yet completed */                  /* queue radio on/off on the wireless worker */
 int nw_wifi_tx(const uint8_t *eth, size_t len);                          /* 0 queued */
+/* Linux shim errors, distinct from BSD errno values. */
+enum { NW_TX_DOWN = -100, NW_TX_FULL = -105 };
 /* A successful queue takes ownership; release runs once on the wireless worker.
  * A rejected queue leaves ownership with the caller. No payload copy here. */
 int nw_wifi_tx_packet(void *context, size_t length, nw_packet_reader reader, void (*release)(void *));

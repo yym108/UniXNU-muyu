@@ -251,7 +251,11 @@ static void *kernel(void *unused)
           const u8 *names = nw_control_get(&request, NW_CONTROL_ATTR_SCAN_SSIDS, &bytes);
           assert(names && bytes == 33 && names[0] == sizeof(ssid) - 1 && !memcmp(names + 1, ssid, sizeof(ssid) - 1));
           __atomic_add_fetch(&scan_frequencies_seen, 1, __ATOMIC_RELEASE);
-        } else assert(open_network ? bytes == 0 : (frequencies && bytes == 4 && WPA_GET_LE32(frequencies) == 5180));
+        } else {
+          assert(open_network ? bytes == 0 : (frequencies && bytes == 4 && WPA_GET_LE32(frequencies) == 5180));
+          const u8 *names = nw_control_get(&request, NW_CONTROL_ATTR_SCAN_SSIDS, &bytes);
+          assert(names && bytes >= 33 && names[0] == sizeof(ssid) - 1 && !memcmp(names + 1, ssid, sizeof(ssid) - 1));
+        }
       }
       event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_SCAN_DONE); send_packet(&b); break;
     case NW_CONTROL_AUTHENTICATE: {

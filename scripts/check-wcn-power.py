@@ -162,6 +162,14 @@ int main(int argc, char **argv) {
     assert(!sheng_wcn_power_get(SHENG_WCN_WLAN));
     before_disable = disable;
     assert(!uke_wcn_power_get(UKE_WCN_BLUETOOTH) && uke_wcn_power_owners() == 3);
+    // Keep BT and the audio supply live across repeated WLAN departures.
+    const unsigned before_enable_cycles = enable;
+    for (unsigned cycle = 0; cycle < 32; ++cycle) {
+        assert(!sheng_wcn_power_put(SHENG_WCN_WLAN) && uke_wcn_power_owners() == 2);
+        assert(!muyu_audio_l7b_get() && l7bVotes == 1);
+        assert(!sheng_wcn_power_get(SHENG_WCN_WLAN) && uke_wcn_power_owners() == 3);
+        assert(enable == before_enable_cycles && disable == before_disable);
+    }
     assert(!uke_wcn_power_put(UKE_WCN_BLUETOOTH));
     assert(sheng_wcn_power_owners() == 1 && disable == before_disable);
     assert(!sheng_wcn_power_put(SHENG_WCN_WLAN));

@@ -56,6 +56,83 @@ static bool cipher_supported(struct wiphy *wiphy, u32 cipher) {
   for (int i = 0; i < wiphy->n_cipher_suites; i++) if (wiphy->cipher_suites[i] == cipher) return true;
   return false;
 }
+/* cfg80211 owns the submitted allocation. Keep the original, self-contained
+ * request for the remaining channels until the first pass is retired. */
+static struct {
+  struct cfg80211_scan_request_int *rest;
+  struct cfg80211_ssid name;
+  u8 bssid[ETH_ALEN];
+  unsigned frequency;
+  u64 generation;
+} probe;
+static void discard_probe(void) {
+  kfree(probe.rest); probe.rest = NULL;
+}
+static struct cfg80211_scan_request_int *first_pass(struct cfg80211_scan_request_int *full,
+                                                   size_t size, size_t ssid_offset, size_t ie_offset) {
+  struct cfg80211_scan_request *req = &full->req;
+  if (!observer.scan_hint || req->n_channels < 2 || !req->n_ssids) return full;
+  memset(probe.bssid, 0, sizeof(probe.bssid));
+  unsigned hint = observer.scan_hint(req, probe.bssid);
+  if (!hint) return full;
+  unsigned i = 0;
+  while (i < req->n_channels && req->channels[i]->center_freq != hint) i++;
+  if (i == req->n_channels || req->channels[i]->band == NL80211_BAND_6GHZ ||
+      (req->channels[i]->flags & (IEEE80211_CHAN_RADAR | IEEE80211_CHAN_NO_IR))) return full;
+  int named = 0;
+  while (named < req->n_ssids && !req->ssids[named].ssid_len) named++;
+  if (named == req->n_ssids) return full;
+  struct cfg80211_scan_request_int *one = kmemdup(full, size, GFP_KERNEL);
+  if (!one) return full;
+  one->req.ssids = (void *)((u8 *)one + ssid_offset);
+  one->req.ssids[0] = probe.name = req->ssids[named]; one->req.n_ssids = 1;
+  if (req->ie_len) one->req.ie = (u8 *)one + ie_offset;
+  one->req.channels[0] = req->channels[i]; one->req.n_channels = 1;
+  memmove(req->channels + i, req->channels + i + 1, (req->n_channels - i - 1) * sizeof(void *));
+  req->n_channels--;
+  probe.rest = full; probe.frequency = hint; probe.generation = generation;
+  lx_log(6, "wifi: directed scan %u MHz, %u remaining", hint, req->n_channels);
+  return one;
+}
+static bool probe_hit(struct cfg80211_registered_device *rdev, unsigned long start) {
+  bool hit = false;
+  struct cfg80211_internal_bss *entry;
+  rcu_read_lock(); spin_lock_bh(&rdev->bss_lock);
+  list_for_each_entry(entry, &rdev->bss_list, list) {
+    if (!time_after(entry->ts, start) || !entry->pub.channel || entry->pub.channel->center_freq != probe.frequency ||
+        (!is_zero_ether_addr(probe.bssid) && !ether_addr_equal(entry->pub.bssid, probe.bssid))) continue;
+    const struct cfg80211_bss_ies *ies = rcu_dereference(entry->pub.ies);
+    const struct element *ssid = ies ? cfg80211_find_elem(WLAN_EID_SSID, ies->data, ies->len) : NULL;
+    if (ssid && ssid->datalen == probe.name.ssid_len && !memcmp(ssid->data, probe.name.ssid, ssid->datalen)) {
+      hit = true; break;
+    }
+  }
+  spin_unlock_bh(&rdev->bss_lock); rcu_read_unlock();
+  return hit;
+}
+/* Called under wiphy lock after cfg80211 freed the first request. Only the
+ * final pass sends SCAN_DONE to the SME and the Apple80211 observer. */
+static bool expand_probe(struct cfg80211_registered_device *rdev) {
+  struct cfg80211_scan_request_int *rest = probe.rest;
+  probe.rest = NULL;
+  if (!rest) return false;
+  if (probe.generation != generation || !primary || !netif_running(primary) || rdev->scan_req ||
+      rdev->scan_msg || !observer.scan_current || !observer.scan_current() || probe_hit(rdev, rest->req.scan_start)) {
+    kfree(rest); return false;
+  }
+  unsigned n = 0;
+  for (unsigned i = 0; i < rest->req.n_channels; i++) {
+    struct ieee80211_channel *channel = rest->req.channels[i];
+    if (!(channel->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ))) rest->req.channels[n++] = channel;
+  }
+  if (!n) { kfree(rest); return false; }
+  rest->req.n_channels = n;
+  rdev->scan_req = rest;
+  if (cfg80211_scan(rdev)) { rdev->scan_req = NULL; kfree(rest); return false; }
+  dev_hold(primary);
+  lx_log(6, "wifi: directed scan missed, expanding to %u channels", n);
+  return true;
+}
 static int scan(struct cfg80211_registered_device *rdev, const struct nw_control_view *view) {
   struct wiphy *wiphy = &rdev->wiphy;
   size_t ssid_bytes, freq_bytes, ie_bytes;
@@ -99,9 +176,15 @@ static int scan(struct cfg80211_registered_device *rdev, const struct nw_control
   if (ie_bytes) memcpy((u8 *)request->req.ie, ies, ie_bytes);
   eth_broadcast_addr(request->req.bssid);
   request->req.wdev = primary->ieee80211_ptr; request->req.wiphy = wiphy;
-  request->req.scan_start = jiffies; request->req.tsf_report_link_id = -1;
+  request->req.scan_start = lx_now_ms(); request->req.tsf_report_link_id = -1;
+  discard_probe();
+  request = first_pass(request, ie_offset + ie_bytes, ssid_offset, ie_offset);
   rdev->scan_req = request;
   int result = cfg80211_scan(rdev);
+  if (result && probe.rest) {
+    kfree(request); request = probe.rest; probe.rest = NULL;
+    rdev->scan_req = request; result = cfg80211_scan(rdev);
+  }
   if (result) { rdev->scan_req = NULL; kfree(request); return result; }
   dev_hold(primary); nl80211_send_scan_start(rdev, primary->ieee80211_ptr);
   return 0;
@@ -299,8 +382,13 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
     if (!result && observer.event) observer.event(NW_CONTROL_AUTHENTICATE, 0, request);
     return common_error(result);
   }
-  case NW_CONTROL_ASSOCIATE: return common_error(associate(rdev, request));
-  case NW_CONTROL_SET_KEY: return common_error(set_key(rdev, request));
+  case NW_CONTROL_ASSOCIATE:
+  case NW_CONTROL_SET_KEY: {
+    unsigned op = request->header.operation;
+    int result = op == NW_CONTROL_ASSOCIATE ? associate(rdev, request) : set_key(rdev, request);
+    if (!result && observer.event) observer.event(op, 0, request);
+    return common_error(result);
+  }
   case NW_CONTROL_DEAUTHENTICATE: {
     const u8 *address = span(request, NW_CONTROL_ATTR_BSSID, ETH_ALEN);
     if (!address || nw_control_get_u32(request, NW_CONTROL_ATTR_REASON, &value) || !value || value > 65535) return NW_CONTROL_INVALID;
@@ -396,6 +484,10 @@ static void opened(void *unused, uint64_t session) { (void)unused; owner = sessi
 static void closed(void *unused, uint64_t session) {
   (void)unused;
   if (owner != session) return;
+  /* Retire carrier before advancing generation. The disconnect from dev_close
+   * is already in the next generation and cannot complete the old join. */
+  if (observer.event) observer.event(NW_CONTROL_DISCONNECTED, 0, NULL);
+  discard_probe();
   owner = 0; generation++; snapshot_free();
   if (primary) {
     if (observer.before_radio_stop) observer.before_radio_stop();
@@ -445,6 +537,7 @@ int nl80211_init(void) {
 }
 void nl80211_exit(void) {
   nw_wifi_control_shutdown(); cancel_work_sync(&ready_work); snapshot_free();
+  discard_probe();
   if (primary) { dev_put(primary); primary = NULL; }
   owner = 0;
 }
@@ -453,6 +546,7 @@ void nl80211_notify_iface(struct cfg80211_registered_device *rdev, struct wirele
   if (command == NL80211_CMD_NEW_INTERFACE && !primary && wdev->iftype == NL80211_IFTYPE_STATION && wdev->netdev) {
     primary = wdev->netdev; dev_hold(primary); queue_work(system_wq, &ready_work);
   } else if (command == NL80211_CMD_DEL_INTERFACE && primary == wdev->netdev) {
+    discard_probe();
     cancel_work_sync(&ready_work); dev_put(primary); primary = NULL; sa_query_registered = false; snapshot_free();
   }
 }
@@ -468,6 +562,7 @@ struct sk_buff *nl80211_build_scan_msg(struct cfg80211_registered_device *rdev, 
   (void)rdev;
   if (!primary || wdev != primary->ieee80211_ptr) return NULL;
   struct sk_buff *message = alloc_skb(NW_CONTROL_HEADER_SIZE, GFP_KERNEL);
+  if (!message || aborted) discard_probe();
   if (!message) return NULL;
   struct nw_control_builder b;
   nw_cfg80211_event_begin(&b, skb_put(message, NW_CONTROL_HEADER_SIZE), NW_CONTROL_HEADER_SIZE,
@@ -475,13 +570,13 @@ struct sk_buff *nl80211_build_scan_msg(struct cfg80211_registered_device *rdev, 
   return message;
 }
 void nl80211_send_scan_msg(struct cfg80211_registered_device *rdev, struct sk_buff *message) {
-  (void)rdev;
   if (!message) return;
   struct nw_control_builder b = { .bytes = message->data, .length = message->len, .capacity = message->len };
   /* A scan may finish after a client reconnect. Never retag its old owner. */
   struct nw_control_view view;
-  if (!nw_control_decode(message->data, message->len, &view) && view.header.generation == generation && view.header.session == owner)
-    nw_cfg80211_event_send(&b);
+  if (!nw_control_decode(message->data, message->len, &view) && view.header.generation == generation && view.header.session == owner) {
+    if (!expand_probe(rdev)) nw_cfg80211_event_send(&b);
+  } else discard_probe();
   kfree_skb(message);
 }
 void nl80211_send_rx_auth(struct cfg80211_registered_device *rdev, struct net_device *dev, const u8 *frame, size_t length, gfp_t gfp) {

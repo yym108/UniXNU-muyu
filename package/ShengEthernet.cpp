@@ -4,7 +4,7 @@
 // checks its vtable against the collection's, net-ether-<build>.json). Its address is the WiFi radio's (WifiProbe.cpp: made from
 // /chosen/unique-chip-id), and it carries the WiFi module's frames (WifiNet.cpp, macOS: sheng_ethernet_wifi_attach): the stack's
 // frames go to the module's transmit queue, received ones enter the interface's ifnet, the link follows the module's join. Before
-// the module attaches, frames are dropped and the link is reported up while the interface is enabled.
+// the module attaches, en0 is available for TimeSync with carrier down on station boots.
 //
 // The system takes en0 for a Wi-Fi interface the way it does on a Mac, where the Wi-Fi driver's Skywalk interface has an
 // IOEthernetController below it that carries the property IOClassNameOverride = "IO80211Controller" (IOKit.framework's
@@ -55,6 +55,7 @@ static int (*volatile gWifiOutput)(mbuf_t);
 static int (*volatile gWifiRequest)(unsigned long, void *);
 static int (*volatile gWifiKernelRequest)(unsigned long, void *, void *, uint32_t);
 static volatile bool gWifiLink;
+static bool gExpectWifi;
 static int (*volatile gAwdlOutput)(mbuf_t);
 static int (*volatile gAwdlRequest)(unsigned long, void *);
 static int (*volatile gAwdlKernelRequest)(unsigned long, void *, void *, uint32_t);
@@ -572,7 +573,7 @@ public:
     }
     IOReturn enable(IONetworkInterface *) override {
         enabled = true;
-        link(isAwdl ? (gAwdlOutput && gAwdlLink) : (!gWifiOutput || gWifiLink));
+        link(isAwdl ? (gAwdlOutput && gAwdlLink) : (gWifiOutput ? gWifiLink : !gExpectWifi));
         return kIOReturnSuccess;
     }
     IOReturn disable(IONetworkInterface *) override {
@@ -583,7 +584,7 @@ public:
 #endif
     // IONetworkController::createOutputQueue() is not overridden (returns NULL), so
     // IONetworkInterface::if_output returns outputPacket()'s value directly as BSD errno_t.
-    // Propagate the Darwin errno from WifiNet/WifiAwdl (0, ENOBUFS, ENOMEM, EINVAL) or
+    // Propagate the Darwin errno from WifiNet/WifiAwdl (0, ENETDOWN, ENOBUFS, ENOMEM, EINVAL) or
     // ENOBUFS when unattached; never return kIOReturnOutputDropped (1 == Darwin EPERM),
     // which turns transient ring pressure into fatal socket EPERM / TLS handshake aborts.
     UInt32 outputPacket(mbuf_t packet, void *) override {
@@ -789,6 +790,8 @@ extern "C" void sheng_ethernet_probe(void)
 {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("ethernet", &enabled, sizeof enabled) || enabled != 1) return;
+    unsigned stage = 0;
+    gExpectWifi = PE_parse_boot_argn("wifi", &stage, sizeof stage) && stage >= 5;
     thread_t thread = nullptr;
     if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
