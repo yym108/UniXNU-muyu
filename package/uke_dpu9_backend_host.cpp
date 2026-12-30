@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host ASan/UBSan test for package/ShengDpu9Backend.cpp against GopFramebuffer NativeDpuBackend.h
+// Host ASan/UBSan test for package/UkeDpu9Backend.cpp against GopFramebuffer NativeDpuBackend.h
 // and UniXNU-sm8550-common Sm8550Dpu9*.h.
 #define SHENG_DPU9_HOST_TEST 1
 #include "UkeDpu9Backend.cpp"
@@ -16,13 +16,18 @@ struct MockRegs {
     std::unordered_map<uint32_t, uint32_t> dsi[2];
     uint64_t ticks = 1000u;
     uint32_t hbb = 15u;
-    uint32_t barriers = 0u;
+    uint32_t barriers = 0u, writes = 0, flushes = 0;
 };
 
 uint32_t mRdMdss(void *c, uint32_t o) { auto *m = static_cast<MockRegs *>(c); return m->mdss[o]; }
 void     mWrMdss(void *c, uint32_t o, uint32_t v) { static_cast<MockRegs *>(c)->mdss[o] = v; }
 uint32_t mRdMdp(void *c, uint32_t o) { auto *m = static_cast<MockRegs *>(c); return m->mdp[o]; }
-void     mWrMdp(void *c, uint32_t o, uint32_t v) { static_cast<MockRegs *>(c)->mdp[o] = v; }
+void     mWrMdp(void *c, uint32_t o, uint32_t v) { auto &m = *static_cast<MockRegs *>(c);
+    ++m.writes;
+    if (o == 0x15018) { ++m.flushes; assert(!(v & (1u<<31))); }
+    assert(o != 0x150b0 && o != 0x150b4 && o != 0x1501c);
+    assert(!(o >= 0x8000 && o < 0xc000) && !(o >= 0x2e000 && o < 0x30000));
+    m.mdp[o] = v; }
 uint32_t mRdDsi(void *c, unsigned i, uint32_t o) { return static_cast<MockRegs *>(c)->dsi[i][o]; }
 void     mWrDsi(void *c, unsigned i, uint32_t o, uint32_t v) { static_cast<MockRegs *>(c)->dsi[i][o] = v; }
 uint64_t mNow(void *c) { return ++static_cast<MockRegs *>(c)->ticks; }
@@ -42,6 +47,12 @@ extern "C" void native_dpu_scanout_released(void) {
     }
 }
 
+static native_dpu::SurfaceKey fixtureKey(uint64_t pa, uint32_t iova, unsigned count) {
+    std::vector<uint64_t> pages(count);
+    for (unsigned i = 0; i < count; ++i) pages[i] = pa + 4096ull*i;
+    return {pages.front(),pages[count/2],pages.back(),iova,count,0};
+}
+
 int main() {
     MockRegs mock;
     // Live bootloader MDSS_UBWC_DEC_HW_VERSION = UBWC 4.3 (0x40030001), FDT overrides HBB to 15.
@@ -52,6 +63,7 @@ int main() {
     mock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppSrcFormat] = 0x237ffu;
     mock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppSrcUnpackPat] = 0x03020001u;
 
+    mock.mdp[0x15000] = 5; mock.mdp[0x15004] = 40;
     gDpu9.io = {&mock, mRdMdss, mWrMdss, mRdMdp, mWrMdp, mRdDsi, mWrDsi, mNow, mHbb, mBar};
     const NativeDpuBackendOps *ops = sheng_dpu9_backend_ops();
     assert(nativeDpuBackendOpsValid(ops));
@@ -77,15 +89,17 @@ int main() {
     layers[0].stride = 3200u * 4u;
     layers[0].iova = 0x10000000u;
     layers[0].geom = {0, 0, 3200, 2136, 0, 0, 3200, 2136};
-    layers[0].surface = {0x900000000ull, 0x900800000ull, 0x901000000ull, 0x10000000u, 6048u, 1u};
+    layers[0].surface = fixtureKey(0x900000000ull,layers[0].iova,6675);
+    assert(uke_dpu9_pair_backing(0,&layers[0].surface));
 
     layers[1].active = true;
     layers[1].mrEligible = true;
-    layers[1].format = native_dpu::kFmtL10r;
+    layers[1].format = native_dpu::kFmtBgra8;
     layers[1].stride = 400u * 4u;
     layers[1].iova = 0x12000000u;
     layers[1].geom = {0, 0, 400, 200, 100, 100, 400, 200};
-    layers[1].surface = {0x902000000ull, 0x902040000ull, 0x902080000ull, 0x12000000u, 80u, 2u};
+    layers[1].surface = fixtureKey(0x902000000ull,layers[1].iova,80);
+    assert(uke_dpu9_pair_backing(1,&layers[1].surface));
 
     assert(ops->canScanout(ops->context, layers, 2u));
     uint64_t hint = 0u;
@@ -105,7 +119,8 @@ int main() {
     // 2. Same-layout fast flip updates addresses without full program.
     const uint64_t prior = layers[0].surface.first;
     layers[0].iova = 0x14000000u;
-    layers[0].surface = {0x930000000ull, 0x930800000ull, 0x931000000ull, 0x14000000u, 6048u, 3u};
+    layers[0].surface = fixtureKey(0x930000000ull,layers[0].iova,6675);
+    assert(uke_dpu9_pair_backing(2,&layers[0].surface));
     assert(ops->present(ops->context, layers, 2u, true, &hint));
     assert(gDpu9.fastFlips == 1u && gDpu9.fullPrograms == 1u);
     assert(!ops->pollLatched(ops->context, &confirm));
@@ -122,28 +137,29 @@ int main() {
     assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
     assert(ops->scanoutBusy(ops->context, layers[1].surface.first));
     assert(releaseCalls == 1u);
-    assert(ops->pollLatched(ops->context, &confirm) && releaseCalls == 1u);
-
-    // Both keys remain on screen when their layer indices change.
-    native_dpu::LayerDesc reordered[2] = {layers[1], layers[0]};
-    assert(ops->present(ops->context, reordered, 2u, false, &hint));
-    mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
-    assert(ops->pollLatched(ops->context, &confirm) && releaseCalls == 1u);
-    assert(ops->activeScanoutKeys(ops->context, live, 4u) == 2u);
-    assert(live[0].first == reordered[0].surface.first && live[1].first == reordered[1].surface.first);
-    assert(gDpu9.fullPrograms == 2u);
+    assert(!ops->pollLatched(ops->context, &confirm) && releaseCalls == 1u);
+    const unsigned priorWrites = mock.writes;
+    layers[1].surface.last += 4096;
+    assert(!ops->present(ops->context,layers,2,true,&hint) && mock.writes == priorWrites);
+    layers[1].surface.last -= 4096;
+    layers[1].ubwc.active = true;
+    assert(!ops->canScanout(ops->context,layers,2));
+    layers[1].ubwc.active = false;
+    assert(ops->blank(ops->context,true));
+    mock.mdp[0x15018] = 0; assert(ops->pollLatched(ops->context,&confirm));
 
     // 3. Scaled NV12 video layer with CSC10 + QSEED4 v3.2.
     native_dpu::LayerDesc vid{};
     vid.active = true;
     vid.format = native_dpu::kFmtNv12Video;
-    vid.iova = 0x20000000u;
+    vid.iova = 0x16000000u;
     vid.geom = {0, 0, 1920, 1080, 0, 0, 3200, 2136};
     vid.video = {0u, 1920u * 1088u, 1920u, 1920u, 1920u * 1088u * 3u / 2u, 709u, false, false, 0u};
-    vid.surface = {0x910000000ull, 0x910100000ull, 0x910200000ull, 0x20000000u, 768u, 3u};
+    vid.surface = {0x910000000ull, 0x910100000ull, 0x910200000ull, 0x16000000u, 768u, 3u};
     assert(ops->canScanout(ops->context, &vid, 1u));
     assert(ops->present(ops->context, &vid, 1u, false, &hint));
-    assert(gDpu9.fullPrograms == 3u);
+    assert(gDpu9.fullPrograms == 2u);
+    mock.mdp[0x15018] = 0; assert(ops->pollLatched(ops->context,&confirm));
     assert(mock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppCsc10Offset] == 3u);
     assert((mock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppQseed4OpMode] & 1u) == 1u);
 
@@ -164,12 +180,15 @@ int main() {
     ubwcLayer.mrEligible = false;
     ubwcLayer.format = native_dpu::kFmtBgra8;
     ubwcLayer.stride = 12800u;
-    ubwcLayer.iova = 0x30000000u;
+    ubwcLayer.iova = 0x10000000u;
     ubwcLayer.geom = {0, 0, 3200, 2136, 0, 0, 3200, 2136};
     ubwcLayer.ubwc = {true, 139264u, 12800u, 256u, 27582464u};
-    ubwcLayer.surface = {0x920000000ull, 0x920800000ull, 0x921000000ull, 0x30000000u, 6734u, 4u};
+    ubwcLayer.surface = {0x920000000ull, 0x920800000ull, 0x921000000ull, 0x10000000u, 6734u, 4u};
     assert(!ops->canScanout(ops->context, &ubwcLayer, 1u));
     native_dpu9_ubwc_mode = 2;
+    gDpu9.linearOnly = true;
+    assert(!native_adreno_dpu_ubwc_mode() && !ops->canScanout(ops->context,&ubwcLayer,1));
+    gDpu9.linearOnly = false;
     assert(ops->canScanout(ops->context, &ubwcLayer, 1u));
     assert(!ops->present(ops->context, &ubwcLayer, 1u, false, &hint));
     const uint64_t anchor = 0x911000000ull;
@@ -188,9 +207,9 @@ int main() {
     assert(!ops->present(ops->context, &wrong, 1u, true, &hint));
     assert(ops->present(ops->context, &ubwcLayer, 1u, false, &hint));
     const uint32_t v0 = sm8550_dpu9::vigBase(0u);
-    assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrc0Addr] == 0x30000000u + 139264u);
+    assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrc0Addr] == 0x10000000u + 139264u);
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrc1Addr] == 0u);
-    assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrc2Addr] == 0x30000000u);
+    assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrc2Addr] == 0x10000000u);
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrc3Addr] == 0u);
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcYstride0] == 12800u);
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcYstride1] == 256u);
@@ -204,11 +223,12 @@ int main() {
     assert(mock.mdp[v0 + kSsppSwPixExtC0Req] == ((2136u << 16) | 1600u));
     assert(native_dpu9_ubwc_diag[5] == 1u);
 
+    mock.mdp[0x15018] = 0; assert(ops->pollLatched(ops->context,&confirm));
     // UBWC fast flip updates addresses only.
-    ubwcLayer.iova = 0x32000000u;
+    ubwcLayer.iova = ubwcLayer.surface.iova = 0x12000000u;
     assert(ops->present(ops->context, &ubwcLayer, 1u, true, &hint));
-    assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrc0Addr] == 0x32000000u + 139264u);
-    assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrc2Addr] == 0x32000000u);
+    assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrc0Addr] == 0x12000000u + 139264u);
+    assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrc2Addr] == 0x12000000u);
     assert(native_dpu9_ubwc_diag[5] == 2u);
 
     assert(native_adreno_invalidate_ubwc_companion_owned(1,anchor,&scan,1));
@@ -238,7 +258,7 @@ int main() {
     layers[0].cursorMask = 3;
     layers[0].cursorFlush = (3u << 11) | (1u << 17);
     assert(ops->present(ops->context, layers, 1, false, &hint));
-    assert(mock.mdp[ctl] == (5u | (6u << 18)) && mock.mdp[ctl + 4] == (40u | (6u << 21)));
+    assert(mock.mdp[ctl] == (0x1000005u | (6u << 18)) && mock.mdp[ctl + 4] == (0x1000028u | (6u << 21)));
     assert(mock.mdp[ctl + sm8550_dpu9::kCtlFetchPipeActive] == 0x30003);
     assert((flush & layers[0].cursorFlush) == layers[0].cursorFlush);
     flush = 0; assert(ops->pollLatched(ops->context, &confirm));
@@ -301,6 +321,72 @@ int main() {
     assert(mock.mdss[kMdssUbwcPredModeReg] == 1u);
     ops->stop(ops->context);
 
-    std::printf("PASS: ShengDpu9Backend host test (2-LM 3200x2136, mainline UBWC 4.0/4.3 HBB/ctrl2/pred/WZYX/PE, registry hooks, multi-layer, fast-flip, NV12+QSEED4, VFP DCS)\n");
+    layers[0].cursorFlush = 0;
+    for (bool split : {false, true}) {
+        mock.mdp[0x45000] = split ? 1u<<31 : 0;
+        mock.mdp[0x6010] = split ? 1600 : 0;
+        mock.mdp[0x15000] = split ? 45 : 5;
+        mock.mdp[0x15004] = split ? 45 : 40;
+        assert(ops->start(ops->context,3200,2136,120));
+        assert(gDpu9.splitKnown && gDpu9.sourceSplit == split);
+        assert(uke_dpu9_pair_backing(2,&layers[0].surface));
+        auto &c = layers[1];
+        c.stride = 256; c.iova = 0x18100000;
+        c.surface = fixtureKey(0x980000000ull,c.iova,256);
+        assert(uke_dpu9_pair_backing(5,&c.surface));
+        auto submit = [&](uint32_t mask) {
+            unsigned before = mock.flushes;
+            assert(ops->present(ops->context,layers,2,true,&hint));
+            assert(mock.flushes == before+1 && flush == mask);
+            before = mock.writes;
+            assert(!ops->present(ops->context,layers,2,true,&hint));
+            assert(!ops->blank(ops->context,true) && before == mock.writes);
+            flush = 1u<<17; assert(!ops->pollLatched(ops->context,&confirm));
+            flush = 0; assert(ops->pollLatched(ops->context,&confirm));
+            assert(!ops->pollLatched(ops->context,&confirm));
+        };
+        c.active = false; submit(0x200c3);
+        c.active = true;
+        // GOP clips the top two pixels of (4,8,40,40) at (1580,-2).
+        for (unsigned x : {1580,1560,1599,1600,1580}) {
+            c.geom = {4,10,40,38,x,0,40,38};
+            submit(0x218c3);
+            const unsigned left = 1600-x;
+            if (left) {
+                assert(mock.mdp[0x24000] == (38u<<16 | left));
+                assert(mock.mdp[0x24008] == (10u<<16 | 4));
+                assert(mock.mdp[0x24010] == x);
+            }
+            if (left < 40) {
+                assert(mock.mdp[0x26000] == (38u<<16 | (40-left)));
+                assert(mock.mdp[0x26008] == (10u<<16 | (4+left)));
+                assert(mock.mdp[0x26010] == (split ? 1600 : 0));
+                assert(mock.mdp[0x26128] == mock.mdp[0x26000]);
+            }
+            assert(mock.mdp[0x150fc] == (0x30000u | (left ? 1 : 0) | (left<40 ? 2 : 0)));
+            assert(mock.mdp[0x44068] == 0x400 && mock.mdp[0x45080] == 0x600);
+            assert(mock.mdp[0x45084] == 0x00ff0000 && !mock.mdp[0x26170]);
+            if (split) assert(mock.mdp[0x15000] == mock.mdp[0x15004]);
+        }
+        c.geom.sh = c.geom.dh = 17; submit(0x218c3);
+        assert(mock.mdp[0x24000] == (17u<<16 | 20));
+        c.geom.dx = 1600; submit(0x218c3);
+        c.geom.dx = 1617; c.geom.dy = 3;
+        const auto fast = gDpu9.fastFlips;
+        assert(ops->present(ops->context,layers,2,true,&hint));
+        assert(flush == (1u<<12) && gDpu9.fastFlips == fast+1);
+        assert(mock.mdp[0x26010] == ((3u<<16) | (split ? 1617u : 17u)));
+        flush=0; assert(ops->pollLatched(ops->context,&confirm));
+        c.active = false; submit(0x210c3);
+        assert(mock.mdp[0x150fc] == 0x30000);
+        assert(mock.mdp[0x15000] == (0x1000000u | (split ? 45 : 5)));
+        assert(mock.mdp[0x15004] == (0x1000000u | (split ? 45 : 40)));
+        assert(ops->blank(ops->context,true));
+        ops->stop(ops->context); assert(gDpu9.started && ops->scanoutBusy(ops->context,layers[0].surface.first));
+        flush = 0; assert(ops->pollLatched(ops->context,&confirm));
+        ops->stop(ops->context); assert(!gDpu9.started);
+    }
+
+    std::printf("PASS: UkeDpu9Backend host test (2-LM 3200x2136, mainline UBWC 4.0/4.3 HBB/ctrl2/pred/WZYX/PE, registry hooks, multi-layer, fast-flip, NV12+QSEED4, VFP DCS)\n");
     return 0;
 }

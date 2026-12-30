@@ -20,6 +20,7 @@ extern "C" void uke_buttons_resume(void);
 extern "C" void uke_gunyah_wdt_sleep_tick(void);
 extern "C" void uke_sleep_backlight(unsigned message);
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern "C" bool uke_backlight_wake_pending(void) __attribute__((weak_import));
 extern "C" void uke_backlight_arm_wake_gate(void) __attribute__((weak_import));
 extern "C" void uke_backlight_power_blank(void) __attribute__((weak_import));
 extern "C" void uke_backlight_power_unblank(void) __attribute__((weak_import));
@@ -304,19 +305,23 @@ extern "C" bool uke_sleep_power_is_blanked(void) {
            __atomic_load_n(&gSleepActive, __ATOMIC_ACQUIRE);
 }
 
-extern "C" bool uke_sleep_wake_idle_display(void) {
+static bool wakeIdleDisplay(bool cover) {
     // Only PM-off or an accepted blank swap qualifies. A zero brightness goal
     // is also used for fades and manual dimming and carries no idle reason.
-    if (!&native_legacy_panel_off || !__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) ||
+    if (!&native_legacy_panel_off || __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 1 ||
         (uke_keyboard_lid_closed && uke_keyboard_lid_closed()) || uke_sleep_power_is_blanked()) return false;
     IOPMrootDomain *root = IOService::getPMRootDomain();
     if (!root) return false;
+    if (cover && uke_backlight_wake_pending && uke_backlight_wake_pending()) return false;
     // Let CoreBrightness supply the wake level behind the fresh-frame gate.
     if (uke_backlight_arm_wake_gate) uke_backlight_arm_wake_gate();
-    root->requestUserActive(root, "Uke power key");
-    IOLog("UKE SLEEP: power button idle display wake\n");
+    root->requestUserActive(root, cover ? "Uke keyboard cover" : "Uke power key");
+    IOLog("UKE SLEEP: %s idle display wake\n", cover ? "keyboard cover" : "power button");
     return true;
 }
+
+extern "C" bool uke_sleep_wake_idle_display(void) { return wakeIdleDisplay(false); }
+extern "C" void uke_keyboard_wake_idle_display(void) { (void)wakeIdleDisplay(true); }
 
 extern "C" void uke_sleep_cancel_power_button(void) {
     __atomic_store_n(&gPowerSleepRequested, false, __ATOMIC_RELEASE);

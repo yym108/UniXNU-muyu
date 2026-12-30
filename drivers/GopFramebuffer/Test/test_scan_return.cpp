@@ -111,6 +111,16 @@ void testCoreSemantics()
     sr.reset();
     assert(sr.lastShown() == nullptr);
     assert(!sr.back(&pageA) && !sr.back(&pageB) && !sr.back(&pageC));
+
+    // Keep the oldest page across more priority insertions than slots.
+    sr.taken(1, &pageA);
+    for (uint64_t seq = 2; seq <= 100; ++seq) {
+        sr.taken(seq, &pageB);
+        if (seq & 1) sr.cancel(seq);
+        else sr.retired(seq);
+    }
+    assert(sr.peekRetired(1) == &pageB);
+    assert(sr.retired(1) == &pageB);
 }
 
 void testThreePageRotationZeroOverlaps()

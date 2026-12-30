@@ -38,8 +38,16 @@ enum CapBits : uint64_t {
     kCapSmmuLeafAudit  = 1ULL << 9,
     kCapDynamicRefresh = 1ULL << 10,
     kCapVfpDcs         = 1ULL << 11,
-    kCapCursorFlush    = 1ULL << 12,
+    kCapDefaultMultiLayer = 1ULL << 12,
+    kCapCursorPosition    = 1ULL << 13,
+    kCapOpaqueRgbBase     = 1ULL << 14,
+    kCapWakeCounters      = 1ULL << 15,
+    kCapDedicatedCursor   = 1ULL << 16,
+    kCapVideoCpuStore     = 1ULL << 17,
+    kCapCursorFlush       = 1ULL << 18,
 };
+static_assert(!(kCapCursorFlush & (kCapDefaultMultiLayer | kCapCursorPosition | kCapOpaqueRgbBase |
+    kCapWakeCounters | kCapDedicatedCursor | kCapVideoCpuStore)), "v1 sideband must be disjoint");
 
 // Fence query status codes returned by querySurfaceFences.
 enum FenceStatus : uint32_t {

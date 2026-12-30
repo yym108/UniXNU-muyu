@@ -18,6 +18,9 @@ extern volatile uint32_t native_adreno_scanout_cancel_returns __attribute__((wea
 extern volatile uint32_t native_adreno_ubwc_requests[4] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_direct[14];
 extern uint64_t native_legacy_cursor[4];
+extern uint32_t native_legacy_planes[27], uke_dpu9_planes[3];
+extern volatile uint32_t native_legacy_swapstat[16], native_legacy_retirement_calls;
+extern volatile uint64_t native_legacy_swap_timeouts;
 extern volatile uint64_t native_legacy_e1_stats[16];
 extern volatile uint64_t native_legacy_fence_hist[8];
 extern int native_adreno_ring_report(char *,size_t) __attribute__((weak_import));
@@ -111,12 +114,19 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_dpu9_ubwc_diag,
 
 static int uke_display_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-    char buf[1536];
+    char buf[2048];
+    uint32_t p[27], b[3];
+    for (unsigned i=0; i<27; ++i) p[i]=__atomic_load_n(&native_legacy_planes[i],__ATOMIC_RELAXED);
+    for (unsigned i=0; i<3; ++i) b[i]=__atomic_load_n(&uke_dpu9_planes[i],__ATOMIC_RELAXED);
     const int prefix = snprintf(buf, sizeof(buf),
         "presents=%u latches=%u ubwc=%u map_fail=%u fallback=%u latch_50ms=%u fence_wait=%u fence_8ms=%u "
         "fence_irq=%llu watch_wake=%llu watch_timeout=%llu fence_us=%u fence_max_us=%u latch_us=%u latch_max_us=%u "
         "timeout_pending=%llu timeout_ready=%llu surface_fallback=%llu "
-        "cursor_updates=%llu cursor_only_flips=%llu cursor_fallbacks=%llu cursor_errors=%llu | ",
+        "cursor_updates=%llu cursor_only_flips=%llu cursor_fallbacks=%llu cursor_errors=%llu "
+        "initial=%u layers=%u cursor_index=%u updated=%x completed=%x active=%x formats=%x/%x reject=%u "
+        "downgrades=%u submit_gen=%u confirmed_gen=%u hides=%u shapes=%u split=%u flush=%x pending=%x "
+        "reject_masks=%x/%x reject_opts=%x/%x drop=%x reject_at=%u deferred=%u resumed=%u adopted=%u unchanged=%u "
+        "cursor_watch_timeout=%u reject_detail=%u validation_pruned=%u retiring=%u retired=%u clears=%llu | ",
         (uint32_t)native_dpu9_stats[1], (uint32_t)native_dpu9_stats[4], native_dpu9_ubwc_diag[5],
         native_legacy_direct[2], native_legacy_direct[7], native_legacy_direct[3],
         native_legacy_direct[9], native_legacy_direct[13],
@@ -128,7 +138,10 @@ static int uke_display_sysctl SYSCTL_HANDLER_ARGS {
         (unsigned long long)__atomic_load_n(&native_legacy_cursor[0], __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&native_legacy_cursor[1], __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&native_legacy_cursor[2], __ATOMIC_RELAXED),
-        (unsigned long long)__atomic_load_n(&native_legacy_cursor[3], __ATOMIC_RELAXED));
+        (unsigned long long)__atomic_load_n(&native_legacy_cursor[3], __ATOMIC_RELAXED),
+        p[0],p[1],p[2],p[3],p[4],p[5],p[6],p[7],p[8],p[9],p[10],p[11],p[12],p[13],b[0],b[1],b[2],
+        p[14],p[15],p[16],p[17],p[18],p[19],p[20],p[21],p[22],p[23],p[24],p[25],p[26],
+        native_legacy_swapstat[11],native_legacy_retirement_calls,(unsigned long long)native_legacy_swap_timeouts);
     if (prefix < 0 || (size_t)prefix >= sizeof(buf)) return EOVERFLOW;
     const unsigned room = (unsigned)sizeof(buf) - (unsigned)prefix;
     const unsigned used = native_legacy_prepare_report(buf + prefix, room);

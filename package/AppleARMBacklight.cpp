@@ -106,6 +106,15 @@ extern "C" void uke_backlight_arm_wake_gate(void) {
     __atomic_store_n(&gWakeAt, mach_absolute_time(), __ATOMIC_RELEASE);
 }
 
+// Coalesce touch reports without extending the fresh-frame deadline.
+extern "C" bool uke_backlight_wake_pending(void) {
+    const uint64_t began = __atomic_load_n(&gWakeAt, __ATOMIC_ACQUIRE);
+    if (!began) return false;
+    uint64_t elapsed;
+    absolutetime_to_nanoseconds(mach_absolute_time() - began, &elapsed);
+    return elapsed < 1500000000ull;
+}
+
 bool deferWakeBrightness(IOTimerEventSource *timer) {
     if (__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) return true;

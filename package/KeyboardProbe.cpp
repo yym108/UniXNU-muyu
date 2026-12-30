@@ -30,6 +30,7 @@ extern "C" {
 }
 
 extern kmod_info_t g_kernel_kmod_info;
+extern "C" void uke_keyboard_wake_idle_display(void) __attribute__((weak_import));
 extern "C" void uke_sleep_keyboard(unsigned);
 extern "C" IOLock *muyu_rpmh_tcs_lock(void) __attribute__((weak_import));
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
@@ -778,6 +779,21 @@ struct KeyboardAuthIO {
     }
 };
 
+// Use raw keys (including Fn hotkeys), but filtered touch contacts so a
+// palm, release or stale coordinates cannot wake the display.
+static bool coverActivity(const Wn8030Frame &f, const uint8_t *report) {
+    if (f.kind == Wn8030Keyboard && f.length == WN8030_KEYBOARD_REPORT) {
+        if (f.report[1]) return true;
+        for (unsigned i = 3; i < f.length; ++i) if (f.report[i] > 3) return true;
+    } else if (f.kind == Wn8030Consumer && f.length >= 3) {
+        return f.report[1] || f.report[2];
+    } else if (f.kind == Wn8030Touchpad && f.length == WN8030_TOUCHPAD_REPORT) {
+        if (report[1] & 3u) return true;
+        for (unsigned i = 0; i < WN8030_TOUCHPAD_FINGERS; ++i) if (report[2 + 6*i] & 1u) return true;
+    }
+    return false;
+}
+
 void handleReport(const Wn8030Frame &f, bool acceptInput) {
     Keyboard *kb = gKb;
     KeyboardAuthIO auth;
@@ -849,6 +865,7 @@ void handleReport(const Wn8030Frame &f, bool acceptInput) {
                 bump(16, (int32_t)wn8030_touchpad_report(f.report, touchpad));
                 report = touchpad;
             }
+            if (uke_keyboard_wake_idle_display && coverActivity(f, report)) uke_keyboard_wake_idle_display();
             sheng_keyboard_cover_input(kb->hid, report, f.length);
             bump(7, f.kind == Wn8030Keyboard ? 1 : f.kind == Wn8030Consumer ? 0x100 : 0x10000);
         }

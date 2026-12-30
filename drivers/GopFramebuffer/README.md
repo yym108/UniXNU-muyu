@@ -20,6 +20,16 @@ On macOS the first accepted swap hands the panel over: the kernel's progress met
 
 Build and interface details: [documentation](https://unixnu.com/drivers/gop-framebuffer). Component sources and dependencies: [catalog](https://unixnu.com/reference/components).
 
+## Paired swap diagnostics
+
+In `kern.unixnu_display`, compare `deferred` with `resumed` after a burst of cursor movement. A priority swap may displace a confirmed frame. The driver keeps its timestamp until it returns to the queue head. Cancellation clears these records. `adopted` counts family heads decoded without a validation record. `unchanged` counts no-op completions. `retiring` and `retired` count calls into the family and returns from completion. `pending` describes only the DPU flush.
+
+The last validation failure retains its masks, options, drop word and accepted count at rejection. For `reject=10`, `reject_detail` identifies masks (1), options or drop word (2), dimensions (3), a surface with an empty update (4), surface class (5), or a non-null surface on blank (6). Capacity failures use 11. The latest decoded masks can change independently.
+
+Paired mode tracks 32 swaps. On 26C5035r a validated swap can still be waiting in the pre-submit queue. When the pending queue drains or a new request needs space, the driver checks both family queues, the current swap and outstanding driver work under the work-loop gate. `validation_pruned` counts abandoned records reclaimed by those checks or by a new swap ID at a recycled address. Compare its delta with `validated_max` and `rejected` during sustained scrolling. The peak includes records awaiting cleanup.
+
+Cursor-only motion queries the wired source surface. Hides need no producer wait. Two changed surfaces or an unavailable source key use both GPU rings. `cursor_watch_timeout` counts watchdog rechecks on upper-only producer waits.
+
 ## Frame diagnostics
 
 `gpu-trace=1` records display arrival, fence and latch in the kernel GPU ring. Repeated pending display queries are coalesced. See [GPU frame diagnostics](https://unixnu.com/porting/gpu-diagnostics) for fields and decoding.

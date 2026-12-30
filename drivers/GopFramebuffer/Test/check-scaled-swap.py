@@ -31,12 +31,12 @@ def extract_method(start_marker, end_marker):
     e = text.index(end_marker, s)
     return text[s:e].replace(' override', '')
 
-cursor_methods = extract_method('    uint8_t cursorMask()', '    static void fenceWakeCallback(').replace(
+cursor_methods = extract_method('    static bool cursorLayerValid(', '    static void fenceWakeCallback(').replace(
     '__asm__ volatile("dsb sy" ::: "memory");', '')
 validate_method = extract_method('    bool validateSwap(', '    // The original slot-188 caller')
 stage_method = extract_method('    void tryStageNext() {', '    void armLatchTimer(')
-kick_method = extract_method('    void kickOnce() {', '    // The GPU client reported')
-retire_en_method = extract_method('    bool retirementEnabled(', '    bool retireSwap(')
+kick_method = extract_method('    void kickSwapQueue() override', '    // The GPU client reported')
+retire_en_method = extract_method('    bool retirementEnabled(', '    // Separately gated retirement')
 finish_method = extract_method('    void finishTransfer(', '#if defined(NATIVE_LEGACY_CLEAR_SWAP_QUEUE)')
 
 # Strip arm64-only inline asm (cntpct_el0 / dsb sy) for portable host execution.
@@ -52,6 +52,7 @@ harness = r'''
 #include "NativeDpuBackend.h"
 #include "NativeGOPWire.h"
 #include "NativeSnapshotPin.h"
+#include "NativeScanReturn.h"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -63,6 +64,8 @@ harness = r'''
 
 using IOReturn = int32_t;
 using addr64_t = uint64_t;
+using IOByteCount = uint64_t;
+constexpr int kIOMemoryMapperNone = 0;
 using vm_size_t = size_t;
 static constexpr IOReturn kIOReturnSuccess = 0;
 static constexpr IOReturn kIOReturnBadArgument = -536870206;
@@ -78,6 +81,7 @@ static constexpr unsigned kRequestSurfaces = 3336;
 
 struct OriginalLegacySwapRequest {
     unsigned char raw[4096];
+    const OriginalLegacySwapRequest *next;
 };
 
 struct PE_Video {
@@ -125,6 +129,10 @@ struct IOMemoryDescriptor : OSObject {
     unsigned prepares = 0;
     bool failRead = false;
     IOReturn prepare() { ++prepares; return 0; }
+    uint64_t getPhysicalSegment(uint64_t off, uint64_t *size, int) {
+        assert(prepares && off < len);
+        *size=len-off;return 0x20000000+off;
+    }
     void complete() { assert(prepares); --prepares; }
     void *getBytesNoCopy() { return data; }
     uint64_t readBytes(uint64_t off, void *dst, uint64_t n) const {
@@ -187,6 +195,7 @@ static struct Counters {
     uint64_t lastTransferBytes = 0;
     unsigned gpuWroteCalls = 0;
     bool gpuReady = true;
+    uint64_t producer = 0;
 } gC;
 
 static PE_Video gVideo = {};
@@ -202,7 +211,14 @@ static bool PE_parse_boot_argn(const char *arg, void *out, int len) {
     std::memcpy(out, &v, 4);
     return true;
 }
-static uint64_t mach_absolute_time() { return 123456; }
+static uint64_t ticks=123456;
+static uint64_t mach_absolute_time() { return ticks; }
+static uint64_t mach_continuous_time() { return ticks; }
+namespace native_timed_present { static uint64_t continuousTime(uint64_t t,uint64_t,uint64_t){return t;} }
+static void absolutetime_to_nanoseconds(uint64_t t,uint64_t *out){*out=t;}
+static void IODelay(unsigned us){ticks+=us*1000;}
+static void IOLog(const char *,...) {}
+static bool latchReady;
 static void flush_dcache64(addr64_t, unsigned, int phys) { assert(phys == 0); ++gC.flushCalls; }
 static bool native_legacy_prepare_scanout() { return true; }
 static void native_legacy_swap_stage(unsigned) {}
@@ -235,7 +251,48 @@ static void obsSet(unsigned, uint64_t) {}
 enum CursorCounter { CursorUpdates, CursorOnlyFlips, CursorFallbacks, CursorErrors };
 static unsigned cursorCounts[4];
 static void countCursor(CursorCounter c) { ++cursorCounts[c]; }
-struct Display {
+static unsigned submits, blanks;
+static bool rejectPresent;
+static NativeDpuBackendOps fakeOps{};
+static const NativeDpuBackendOps *gDpuBackendOps=&fakeOps;
+static unsigned uke_dpu9_pair_flush(){return 0x218c3;}
+static bool uke_dpu9_pair_backing(unsigned,const native_dpu::SurfaceKey *) {return true;}
+#include "stats.inc"
+static bool (*querySurface)()=[](){return true;};
+#define native_adreno_surface_fence (*querySurface)
+struct IOMobileFramebufferLegacy : OSObject {
+    IOMobileFramebufferLegacy():OSObject("Display"){}
+    uint64_t pendingSwapTime=0,pendingSwapAbsTime=0,lastRetiredTime=0;
+    void completeCurrentSwap(){++gC.finishCalls;lastRetiredTime=pendingSwapTime;}
+};
+static void native_legacy_retirement_observed(OSObject *) {}
+struct Display : IOMobileFramebufferLegacy {
+    using NativeLegacyDisplay=Display;
+    bool gated=false, kicking=false, gopSurfaceFence=true, fenceWatchExpired=false;
+    Display *getWorkLoop(){return this;}
+    bool inGate()const{return gated;}
+    template<class F> IOReturn runAction(F f,OSObject *owner,void *arg){
+        assert(!gated);gated=true;auto rc=f(owner,arg,nullptr,nullptr,nullptr);gated=false;return rc;
+    }
+    const OriginalLegacySwapRequest *preSubmit=nullptr,*current=nullptr,*taken=nullptr;
+    const OriginalLegacySwapRequest *preSubmitRequest() const {return preSubmit;}
+    const OriginalLegacySwapRequest *currentSwapRequest() const {return current;}
+    const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *r) const {
+        return r==pendingReq && following?following:r->next;
+    }
+    static uint32_t familySwapId(const OriginalLegacySwapRequest *r) {
+        uint32_t id;std::memcpy(&id,r->raw+1140,4);return id;
+    }
+    uint64_t seqOf(const OriginalLegacySwapRequest *r) const {return r==taken?1:0;}
+    void untake(const OriginalLegacySwapRequest *r) {if(r==taken)taken=nullptr;}
+    void armVsync(){++gC.kickCalls;}
+    void scanReturnRetired(const OriginalLegacySwapRequest *){}
+    const OriginalLegacySwapRequest *following=nullptr;
+    bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *r){
+        ++retireCalls;
+        if(!gC.retireOk || pendingReq!=r)return false;
+        pendingReq=queuedAfter(r);following=nullptr;return true;
+    }
     uint32_t dispW = 3048, dispH = 2032;
     IOMemoryMap *bootMapping = nullptr;
     void *shadow = nullptr; uint64_t shadowBytes = 0; bool shadowValid = false;
@@ -244,8 +301,6 @@ struct Display {
     bool directOn = true, directBoot = false, gopDirectPipeline = true, phase1 = false;
     int shownSlot = 0, pendingSlot = -1, stagedSlot = -1;
     uint32_t stagedStride = 0;
-    const OriginalLegacySwapRequest *validated[8] = {};
-    uint64_t validatedAt[8] = {};
     const OriginalLegacySwapRequest *pendingReq = nullptr;
     const OriginalLegacySwapRequest *nextUntaken = nullptr;
     const OriginalLegacySwapRequest *latchRequest = nullptr;
@@ -256,22 +311,28 @@ struct Display {
     uint32_t pendingObs5FrameId = 0, pendingFenceWaitUs = 0, lastFenceWaitUs = 0;
     uint8_t pendingDigestFlags = 0;
     bool stagedReady = false;
-    int fakeFenceTimer = 1;
-    int *fenceTimer = &fakeFenceTimer;
-    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; native_dpu::UbwcInfo ubwc{}; };
+    struct Timer {unsigned delay=0; void setTimeoutUS(unsigned us){delay=us;}} fakeFenceTimer;
+    Timer *fenceTimer = &fakeFenceTimer;
+    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; native_dpu::UbwcInfo ubwc{};
+        uint64_t physical=1,midPhysical=2,lastPhysical=3; uint32_t pages=6675; uint64_t bindingSerial=0; };
     static bool bindingCurrent(const DirectSlot &) { return true; }
     DirectSlot directSlots[4] = {};
     bool hwCursorOn = false, rekick = false, pendingBackend = false, hasBackendLayout = false;
-    bool cursorActive[2] = {}, cursorSuspended = false, cursorQuarantined = false;
-    static constexpr uint32_t kCtlFlush = 0x15018, kCursorBytes = 1<<20;
-    static constexpr uint32_t kDma[2] = {0x24000,0x26000}, kLm[2] = {0x44000,0x45000};
-    uint32_t *mdp = nullptr, pendingFlushMask = 0, cursorStats[8] = {};
-    uint32_t vigUbwcStatic = 0, vigFetchConfig = 0, vigQosCtrl = 0;
-    uint32_t cursorIova = 0x18000000, cursorOffset = 0;
+    bool cursorSuspended=false,backendActive=true,pairAdvertised=false,downgraded=false;
+    uint32_t shownStride=0;
+    const OriginalLegacySwapRequest *fenceFor=nullptr;
+    native_dpu::SurfaceKey cursorKeys[2]={{1,2,3,0x18000000,256},{4,5,6,0x18100000,256}};
+    int mapError=0;
+    bool slotProtected(int k) const {return shownPair.owns(k) || pendingPair.owns(k);}
+    void releaseSlot(unsigned k) {assert(!slotProtected(int(k)));directSlots[k]={};}
+    void disarmFenceWatch() {}
+    void downgradeAndHold(unsigned) {downgraded=true;hwCursorOn=false;hasBackendLayout=false;}
+    static constexpr uint32_t kCursorBytes = 1<<20;
+    uint32_t pendingFlushMask = 0, cursorStats[8] = {}, cursorOffset = 0;
     IOMemoryDescriptor *cursorBuffer = nullptr;
-    void publishCursorStats() {}
-    void publishLayerCount() { assert(!hwCursorOn); }
-    bool cursorIdle() { mdp[kCtlFlush/4] = 0; return true; }
+    bool cursorQuarantined=false;
+    struct {void reset(){}} scanReturn;
+    unsigned takenSwaps[native_display::kValidationCapacity]{};
     struct E1Snapshot {} pendingE1, stagedE1;
     native_display::SnapshotPin snapshotPin;
     static inline const char scanBlank = 0;
@@ -279,19 +340,11 @@ struct Display {
 
     void getDisplayDimensions(uint32_t *w, uint32_t *h) const { *w = dispW; *h = dispH; }
     void handOffConsole() { ++handoffCalls; }
-    bool isValidated(const OriginalLegacySwapRequest *r) const {
-        for (auto *e : validated) if (e && e == r) return true;
-        return false;
-    }
-    void addValidated(const OriginalLegacySwapRequest *r) { validated[0] = r; }
-    void removeValidated(const OriginalLegacySwapRequest *r) { if (validated[0] == r) validated[0] = nullptr; }
-    unsigned validatedCount() const { return validated[0] ? 1u : 0u; }
     void stat(unsigned i) { ++native_legacy_swapstat[i]; }
     void note(unsigned, int, const OriginalLegacySwapRequest *) {}
     void noteFlipDelay(const OriginalLegacySwapRequest *) {}
     void obsPath(unsigned) {}
     uint64_t nowUs() const { return 1; }
-    uint64_t traceId(const OriginalLegacySwapRequest *) const { return 1; }
     static auto halfOfferFormat() { return NGP_RGBA16F_LINEAR; }
     const OriginalLegacySwapRequest *pendingSwapRequest() const { return pendingReq; }
     const OriginalLegacySwapRequest *firstUntaken() const { return nextUntaken; }
@@ -299,11 +352,20 @@ struct Display {
     void noteScanTaken(const OriginalLegacySwapRequest *, const void *) {}
     int directSlot(OSObject *s, IOMemoryDescriptor *m) {
         ++gC.directSlotCalls;
+        if(mapError)return mapError;
+        if(pairMode) {
+            for(int k=0;k<4;++k)if(!slotProtected(k)) {
+                directSlots[k]={s,m,0x10000000U+unsigned(k)*0x02000000U};return k;
+            }
+            return -1;
+        }
         directSlots[1] = {s, m, 0x10000000U};
         return 1;
     }
-    bool gpuWrote(const OriginalLegacySwapRequest *, const DirectSlot *, E1Snapshot *) {
+    bool gpuWrote(const OriginalLegacySwapRequest *, const DirectSlot *slot, E1Snapshot *) {
         ++gC.gpuWroteCalls;
+        gC.producer=slot?slot->physical:0;
+        if(slot && slot->physical==0x20000000)assert(slot->midPhysical==0x20002000 && slot->lastPhysical==0x20003000);
         return gC.gpuReady;
     }
     const NativeDpuBackendOps *flip(uint32_t iova, uint32_t, const DirectSlot *slot, uint32_t extraFlush) {
@@ -314,14 +376,6 @@ struct Display {
     void armLatchTimer(bool) {}
     void advanceStagedFence() {}
     void directToBoot() { ++gC.directToBootCalls; directBoot = true; shownSlot = -1; }
-    bool retireSwap(const OriginalLegacySwapRequest *r, bool force, uint64_t) {
-        ++retireCalls;
-        if (!retirementEnabled(force) || !gC.retireOk) return false;
-        ++gC.finishCalls;
-        removeValidated(r);
-        return true;
-    }
-    void kickSwapQueue() { ++gC.kickCalls; }
 #include "methods.inc"
 };
 
@@ -331,6 +385,7 @@ static OriginalLegacySwapRequest makeReq(OSObject *s0, uint32_t sw, uint32_t sh,
     uint32_t opt0 = 0, uint32_t opt1 = 0, uint32_t opt2 = 0,
     OSObject *s1 = nullptr) {
     OriginalLegacySwapRequest r = {};
+    static uint32_t id=0; ++id;std::memcpy(r.raw+1140,&id,4);
     OSObject *surfaces[4] = {s0, s1, nullptr, nullptr};
     std::memcpy(r.raw + kRequestSurfaces, surfaces, sizeof(surfaces));
     std::memcpy(r.raw + kRequestRect0, src, 16);
@@ -360,55 +415,218 @@ int main() {
     Display d;
     d.bootMapping = &bootMap;
 
-    // Layer 1 has independent source/destination rectangles. Exercise the real
-    // work-loop cursor path with a simulated CTL and driver-owned DMA buffer.
-    {
+    fakeOps.abiVersion=1;fakeOps.structSize=sizeof(fakeOps);
+    fakeOps.canScanout=[](void *,const native_dpu::LayerDesc *l,uint32_t n) {
+        return n==2 && l[0].active && !l[0].cursorMask && !l[0].cursorFlush;
+    };
+    fakeOps.present=[](void *,const native_dpu::LayerDesc *,uint32_t,bool,uint64_t *) {
+        if(rejectPresent)return false;
+        ++submits;return true;
+    };
+    fakeOps.pollLatched=[](void *,uint64_t *){return latchReady;};
+    fakeOps.blank=[](void *,bool b){assert(b);++blanks;return true;};
+    for(int failure=0;failure<5;++failure) {
+        blanks=0;
+        gC={};
         Display c;
-        c.dispW=3200; c.dispH=2136; c.bootMapping=&bootMap;
-        std::vector<uint32_t> regs(0x46000/4);
+        c.dispW=3200;c.dispH=2136;c.bootMapping=&bootMap;c.directBoot=true;
         std::vector<uint8_t> images(2*c.kCursorBytes), pixels(64*256,0x45);
-        IOMemoryDescriptor dma(images.data(), images.size()), src(pixels.data(), pixels.size());
+        IOMemoryDescriptor dma(images.data(),images.size()),src(pixels.data(),pixels.size());
+        IOMemoryDescriptor base(nullptr,3200*2136*4),large(nullptr,800*600*4);
+        FakeSurface desktop(&base,3200,2136,12800,base.len,0x42475241U,0);
+        FakeSurface overlay(&large,800,600,3200,large.len,0x42475241U,0);
         FakeSurface cur(&src,64,64,256,pixels.size(),0x42475241U,0);
-        c.cursorBuffer=&dma; c.mdp=regs.data(); c.hwCursorOn=true;
-        regs[0x150fc/4]=0x30000; regs[0x15000/4]=5; regs[0x15004/4]=40;
-        const uint32_t full[4]={0,0,3200,2136}, crop[4]={4,8,40,40};
+        c.cursorBuffer=&dma;c.hwCursorOn=c.pairMode=c.pairAdvertised=true;
+        const uint32_t full[4]={0,0,3200,2136},crop[4]={4,8,40,40};
+        auto first=makeReq(&desktop,3200,2136,full,full);
         auto req=makeReq(nullptr,3200,2136,full,full,2,0,0,0,0,0,&cur);
         std::memcpy(req.raw+kRequestRect0+16,crop,16);
-        auto move=[&](int x,int y,int w=40){
-            int32_t dst[4]={x,y,w,40}; std::memcpy(req.raw+kRequestRect1+16,dst,16);
+        auto move=[&](int x,int y){
+            int32_t dst[4]={x,y,40,40};std::memcpy(req.raw+kRequestRect1+16,dst,16);
             return c.validateSwap(&req);
         };
         auto kick=[&](OriginalLegacySwapRequest &r){
-            c.pendingReq=&r; c.latchRequest=nullptr; c.transferred=false; c.kickOnce();
-            assert(!src.prepares && c.shownSlot==0 && !c.flipCalls);
+            c.pendingReq=&r;c.kickOnce();assert(!src.prepares && !c.flipCalls && !gC.directToBootCalls);
         };
-        gC={};
-        assert(!move(0,0,41)); cur.fmt=0x26424741; assert(!move(0,0)); cur.fmt=0x42475241;
-        cur.stride=65536; assert(!move(0,0)); cur.stride=256;
-        assert(move(1580,-2)); kick(req);
-        assert(c.cursorMask()==3 && regs[0x150fc/4]==0x30003 && c.latchRequest==&req);
-        assert(regs[0x24008/4]==(10u<<16|4) && regs[0x26008/4]==(10u<<16|24));
-        assert(regs[0x24000/4]==(38u<<16|20) && regs[0x26010/4]==0);
-        assert((c.pendingFlushMask&(3u<<11))==(3u<<11) && !(c.pendingFlushMask&3));
-        assert(images[c.kCursorBytes]==0x45 && gC.flushCalls==1);
-        pixels[0]=0x92; assert(move(1600,2126)); kick(req);
-        assert(c.cursorMask()==2 && regs[0x26000/4]==(10u<<16|40));
-        assert(images[c.kCursorBytes]==0x45 && images[0]==0x92 && gC.flushCalls==2);
-        assert(move(-10,0)); kick(req); assert(c.cursorMask()==1 && regs[0x24008/4]==(8u<<16|14));
+        auto ack=[&](){
+            assert(c.pairArmed && c.pendingBackend && c.latchRequest);
+            c.confirmPair();c.removeValidated(c.latchRequest);c.latchRequest=nullptr;c.transferred=false;
+        };
+        assert(!move(0,0) && !c.downgraded);
+        assert(c.validateSwap(&first));kick(first);assert(c.directBoot);ack();assert(!c.directBoot);
+        if(failure==0) {
+            Display q{};q.bootMapping=&bootMap;q.pairMode=q.hwCursorOn=true;q.shownPair=c.shownPair;
+            // 16 desktop updates interleaved with 16 visible cursor-only moves.
+            std::vector<OriginalLegacySwapRequest> burst(32,first);
+            int32_t dst[4]={20,40,40,40};
+            for(unsigned i=0;i<burst.size();++i) {
+                if(i&1) {
+                    burst[i]=req;
+                    std::memcpy(burst[i].raw+kRequestRect1+16,dst,16);
+                }
+                burst[i].raw[1140]=uint8_t(i+1);
+                burst[i].next=q.preSubmit;q.preSubmit=&burst[i];
+                assert(q.validateSwap(&burst[i]) && q.validatedCount()==i+1);
+            }
+            assert(native_legacy_planes[Reject]!=11 && native_legacy_swapstat[15]==32);
+            const auto trace=q.traceId(&burst[31]);
+            assert(trace && q.validatedMachAt(&burst[31])==ticks);
+            auto extra=burst[31];extra.next=nullptr;extra.raw[1140]=33;
+            // Two live queues. Defer slot 31 behind a priority head.
+            q.pendingReq=&burst[30];burst[30].next=&burst[31];burst[31].next=nullptr;
+            q.preSubmit=&burst[29];q.transferred=true;q.kicking=true;
+            q.finishTransfer(&burst[31],true,98765);q.kicking=false;
+            assert(q.pairRetireTime[31]==98765 && !q.transferred);
+            assert(!q.validateSwap(&extra) && native_legacy_planes[Reject]==11);
+            assert(q.validatedCount()==32 && !q.isValidated(&extra));
+            for(auto &r:burst)assert(q.isValidated(&r));
+            // Simulate a post-validation submit error unlinking one request.
+            burst[15].next=&burst[13];
+            assert(q.validateSwap(&extra) && q.validatedCount()==32);
+            assert(!q.isValidated(&burst[14]) && q.isValidated(&extra));
+            assert(q.traceId(&burst[31])==trace && q.pairRetireTime[31]==98765);
+            assert(native_legacy_planes[ValidationPruned]==1);
+            // Retire the priority head and resume the displaced swap once.
+            q.gated=true;q.transferred=true;q.finishTransfer(&burst[30],true,87654);
+            assert(!q.pendingReq && !q.transferred && q.lastRetiredTime==98765);
+            assert(!q.isValidated(&extra) && q.validatedCount()==29);
+            for(unsigned i=0;i<30;++i)assert(q.isValidated(&burst[i])==(i!=14));
+            // An empty pending queue must preserve each independent owner.
+            q.preSubmit=nullptr;q.current=&burst[0];q.gpuRequest=&burst[1];
+            q.latchRequest=&burst[2];q.stagedRequest=&burst[3];q.fenceFor=&burst[4];
+            q.snapshotPin.deferredRequest=&burst[5];q.taken=&burst[6];q.pairRetireTime[7]=456;
+            q.pruneValidations();assert(q.validatedCount()==8);
+            for(unsigned i=0;i<8;++i)assert(q.isValidated(&burst[i]));
+            q.current=q.gpuRequest=q.latchRequest=q.stagedRequest=q.fenceFor=q.taken=nullptr;
+            q.snapshotPin.cancelPendingWork();q.pairRetireTime[7]=0;
+            q.kickSwapQueue();assert(!q.validatedCount());
+            // Same address, new swap ID must start with fresh timing and trace.
+            assert(q.validateSwap(&extra));const auto oldTrace=q.traceId(&extra);
+            assert(q.validateSwap(&extra) && q.traceId(&extra)==oldTrace);
+            q.pairRetireTime[q.validationSlot(&extra)]=1234;
+            ++ticks;++extra.raw[1140];assert(q.validateSwap(&extra));
+            assert(q.validatedMachAt(&extra)==ticks && q.traceId(&extra)!=oldTrace);
+            assert(!q.pairRetireTime[q.validationSlot(&extra)]);
+            q.kickSwapQueue();assert(!q.validatedCount());
+            assert(native_legacy_planes[ValidationPruned]==33);
+            // No dereference of stale pointers, including on head adoption.
+            auto *abandoned=new OriginalLegacySwapRequest[32];
+            for(unsigned i=0;i<32;++i) {
+                abandoned[i]=first;assert(q.validateSwap(&abandoned[i]));
+            }
+            delete[] abandoned;
+            auto empty=makeReq(nullptr,3200,2136,full,full,0,0,0);
+            q.pendingReq=&empty;q.kickSwapQueue();
+            assert(!q.pendingReq && !q.validatedCount() && native_legacy_planes[ValidationPruned]==65);
+            assert(native_legacy_planes[Adopted]==1 && native_legacy_planes[Resumed]==1);
+            std::puts("PASS 32 live swaps, capacity, both queues, deferred resume, drain and address reuse");
+            gC={};native_legacy_planes[Deferred]=native_legacy_planes[Resumed]=native_legacy_planes[Adopted]=0;
+        }
+        assert(move(1580,-2));gC.gpuReady=false;kick(req);assert(!c.pairArmed && !gC.flushCalls);
+        assert(gC.producer==0x20000000);
+        gC.gpuReady=true;c.transferred=false;kick(req);
+        assert(c.pendingPair.mask()==3 && c.shownPair.mask()==1 && !c.cursorOffset);
+        assert((c.pendingPair.layers[1].geom==native_dpu::Geometry{4,10,40,38,1580,0,40,38}));
+        assert(c.pendingFlushMask==0x1803 && images[c.kCursorBytes]==0x45);ack();
+        pixels[0]=0x92;req.raw[kRequestMasks+4]=2;
+        assert(move(1600,2126));kick(req);assert(c.pendingPair.layers[1].geom.sh==10);
+        assert(images[c.kCursorBytes]==0x45 && images[0]==0x92 && gC.flushCalls==2);ack();
+        assert(move(-10,0));kick(req);assert(c.pendingPair.layers[1].geom.sx==14);ack();
+        auto retained=c.shownPair.layers[1].iova;
+        assert(c.validateSwap(&first));kick(first);assert(c.pendingPair.layers[1].iova==retained);ack();
         auto hide=makeReq(nullptr,3200,2136,full,full,2,2,0);
-        assert(c.validateSwap(&hide)); kick(hide);
-        assert(!c.cursorMask() && regs[0x150fc/4]==0x30000 && regs[0x15000/4]==5 && regs[0x15004/4]==40);
-        assert(cursorCounts[CursorOnlyFlips]==4 && cursorCounts[CursorUpdates]==4);
-        assert(c.validateSwap(&hide)); kick(hide); assert(c.retireCalls==1 && !c.latchRequest);
-        assert(move(INT32_MAX,INT32_MIN)); kick(req); assert(!c.cursorMask() && c.retireCalls==2);
-        assert(move(100,100)); kick(req); c.cursorSuspended=true; c.resetCursor();
-        assert(!c.cursorMask() && !move(100,100)); c.cursorSuspended=false;
-        regs[0x24030/4]=0; assert(move(110,120)); kick(req); assert(regs[0x24030/4]==0x237ff);
-        src.failRead=true; assert(move(120,100)); kick(req);
-        assert(!c.hwCursorOn && !c.cursorMask() && cursorCounts[CursorErrors]==1);
-        assert(!c.validateSwap(&hide) && !gPanelBlanked && !native_legacy_panel_off);
-        std::puts("PASS: cursor crop, seam, edge, cache, DMA alternation, hide, resume and fallback");
+        const auto waits=gC.gpuWroteCalls;
+        assert(c.validateSwap(&hide));kick(hide);ack();assert(c.shownPair.mask()==1 && !blanks);
+        assert(gC.gpuWroteCalls==waits);
+        unsigned before=submits;
+        hide.raw[kRequestMasks+4]=0;assert(c.validateSwap(&hide));kick(hide);
+        assert(!c.latchRequest && c.retireCalls==1 && submits==before);
+        assert(move(INT32_MAX,INT32_MIN));kick(req);assert(c.retireCalls==2 && submits==before);
+        auto combined=makeReq(&desktop,3200,2136,full,full,3,2,0,0,0,0,&overlay);
+        uint32_t wide[4]={0,0,800,600};
+        std::memcpy(combined.raw+kRequestRect0+16,wide,16);
+        std::memcpy(combined.raw+kRequestRect1+16,wide,16);
+        assert(c.validateSwap(&combined));kick(combined);ack();
+        assert(!gC.producer); // dual-ring coverage for two changed surfaces
+        assert(c.shownPair.slots[0]>=0 && c.shownPair.slots[1]>=0 && c.shownPair.slots[0]!=c.shownPair.slots[1]);
+        // Cancellation severs the request but preserves both generations.
+        auto previous=c.shownPair;
+        assert(c.validateSwap(&combined));kick(combined);
+        assert(c.pendingPair.slots[0]!=previous.slots[0] && c.pendingPair.slots[1]!=previous.slots[1]);
+        unsigned slow=native_legacy_direct[3];
+        c.cancelPair(false);c.removeValidated(&combined);c.transferred=false;
+        ticks+=51000000;latchReady=false;
+        assert(!c.pollPair() && !c.pollPair() && native_legacy_direct[3]==slow+1);
+        assert(c.pairArmed && !c.latchRequest && c.shownPair.generation==previous.generation);
+        latchReady=true;assert(c.pollPair());c.confirmPair();
+        assert(!c.latchRequest && c.retireCalls==2);
+        auto held=c.shownPair;
+        if(failure==4) {
+            auto tiny=makeReq(&cur,3200,2136,crop,crop);
+            assert(!c.validateSwap(&tiny) && c.retireCalls==2);
+        } else {
+            src.failRead=failure==0;rejectPresent=failure==1;
+            if(failure>=2){c.mapError=failure==2?-1:-2;assert(c.validateSwap(&combined));kick(combined);}
+            else {assert(move(5,5));kick(req);}
+            assert(c.retireCalls==3);rejectPresent=false;c.mapError=0;
+        }
+        assert(c.downgraded && !c.hwCursorOn && c.shownPair.generation==held.generation);
+        assert(!c.validateSwap(&hide) && !gPanelBlanked && !native_legacy_panel_off && !blanks);
+        assert(c.validateSwap(&first));kick(first);
+        assert(c.shownPair.mask()==3 && c.pendingPair.mask()==1);ack();assert(c.shownPair.mask()==1);
+        auto off=makeReq(nullptr,3200,2136,full,full,3,3,0);
+        assert(c.validateSwap(&off) && gC.lastReason==5);kick(off);ack();
+        assert(blanks==1 && !c.shownPair.mask() && native_legacy_panel_off);
+        assert(c.validateSwap(&first));kick(first);ack();assert(!native_legacy_panel_off);
     }
+    std::puts("PASS: pair merge, crop, producer wait, both completion masks, hide, copy/map/present failure and retry");
+
+    // A real reject happens before enqueue. A different request then latches
+    // behind a priority cursor hide. The family can only retire the head.
+    {
+        gC={};Display c;c.bootMapping=&bootMap;c.pairMode=c.hwCursorOn=true;
+        IOMemoryDescriptor base(nullptr,3200*2136*4);
+        FakeSurface desktop(&base,3200,2136,12800,base.len,0x42475241U,0);
+        const uint32_t full[4]={0,0,3200,2136};
+        auto bad=makeReq(nullptr,3200,2136,full,full,2,2,0,1);
+        assert(!c.validateSwap(&bad) && !c.downgraded && gC.lastReason==6);
+        assert(native_legacy_planes[Reject]==10 && native_legacy_planes[RejectOptions]==1);
+        assert(native_legacy_planes[RejectDetail]==Display::PairInput::Options);
+        assert(!gC.finishCalls && !c.isValidated(&bad));
+        auto a=makeReq(&desktop,3200,2136,full,full);
+        auto b=makeReq(nullptr,3200,2136,full,full,2,2,0);
+        auto empty=makeReq(nullptr,3200,2136,full,full,0,0,0);
+        assert(c.validateSwap(&a));c.pendingReq=&a;c.kickSwapQueue();
+        assert(c.pairArmed && c.latchRequest==&a);
+        // The first confirmed desktop allows cursor deltas to validate.
+        c.confirmPair();c.latchRequest=nullptr;c.finishTransfer(&a,true,1111);
+        gC={};assert(c.validateSwap(&a));c.pendingReq=&a;c.kickSwapQueue();
+        assert(c.validateSwap(&b) && c.validateSwap(&empty) && c.validatedCount()==3);
+        c.pendingReq=&b;c.following=&a;
+        c.kickSwapQueue();assert(c.latchRequest==&a && !gC.finishCalls);
+        unsigned before=submits;
+        c.confirmPair();c.latchRequest=nullptr;c.finishTransfer(&a,true,12345);
+        assert(!c.pendingReq && !c.transferred && !c.latchRequest && !c.isValidated(&a));
+        assert(gC.finishCalls==2 && c.lastRetiredTime==12345 && submits==before);
+        assert(native_legacy_planes[Deferred]==1 && native_legacy_planes[Resumed]==1);
+        assert(native_legacy_planes[Reject]==10 && native_legacy_planes[RejectOptions]==1);
+        c.pendingReq=&empty;c.kickSwapQueue();
+        assert(gC.finishCalls==3 && !c.validatedCount() && !gPanelBlanked && !c.downgraded);
+        // An internal head with no validation slot used to stop every kick.
+        c.pendingReq=&b;c.following=&a;c.kickSwapQueue();
+        assert(gC.finishCalls==4 && c.pairArmed && c.latchRequest==&a && submits==before+1);
+        assert(native_legacy_planes[Adopted]==2);
+        c.confirmPair();c.latchRequest=nullptr;
+        gC.retireOk=false;c.finishTransfer(&a,true,23456);
+        assert(c.transferred && c.fakeFenceTimer.delay && c.isValidated(&a));
+        gC.retireOk=true;c.transferred=false;c.kickSwapQueue();
+        assert(gC.finishCalls==5 && c.lastRetiredTime==23456 && !c.validatedCount() && submits==before+1);
+        assert(c.validateSwap(&empty));c.pendingReq=&empty;
+        gC.retireOk=false;c.kickSwapQueue();assert(c.transferred && c.isValidated(&empty));
+        gC.retireOk=true;c.transferred=false;c.kickSwapQueue();
+        assert(gC.finishCalls==6 && !c.lastRetiredTime && !c.validatedCount() && submits==before+1);
+    }
+    std::puts("PASS: reject=10, priority displacement, deferred completion, internal head and retry");
 
     /* === 1. Native 1:1 full-frame Mode 18 (3048x2032 BGRA) fast path === */
     {
@@ -631,7 +849,11 @@ int main() {
 
 with tempfile.TemporaryDirectory(prefix='gop-scaled-swap-') as directory:
     root = Path(directory)
-    (root / 'methods.inc').write_text('\n'.join([cursor_methods, stage_method, kick_host, retire_en_method, finish_method, validate_method]))
+    (root / 'stats.inc').write_text(extract_method('extern "C" {uint32_t native_legacy_planes', 'enum CursorCounter'))
+    tracking = (extract_method('    static constexpr unsigned kValidationCapacity=', '    static uint64_t nowUs()') +
+                extract_method('    unsigned validatedCount()', '    void stat(') +
+                extract_method('    bool validationInFlight(', '    const OriginalLegacySwapRequest *gpuRequest='))
+    (root / 'methods.inc').write_text('\n'.join([tracking, cursor_methods, extract_method('    bool pollPair()', '    void latchTick()'), stage_method, kick_host, retire_en_method, finish_method, validate_method]))
     (root / 'test.cpp').write_text(harness)
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',

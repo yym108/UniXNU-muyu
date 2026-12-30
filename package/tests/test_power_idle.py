@@ -17,6 +17,7 @@ program = r'''
 #include <cassert>
 #include <cstdio>
 #include "UkeBacklightState.h"
+#include "Wn8030.h"
 static unsigned active, sleepNow, cancels, claims, blanks;
 static bool lid, ready = true, rootAvailable = true;
 static bool gPowerSleepRequested, gSleepActive, gPowerCancelWake;
@@ -45,6 +46,7 @@ static uint64_t mach_absolute_time() { return now; }
 static void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *ns) { *ns = ticks; }
 struct IOTimerEventSource { void setTimeoutMS(unsigned ms) { assert(ms == 20); } } timer;
 '''
+program += section('KeyboardProbe.cpp', 'static bool coverActivity(', 'void handleReport(')
 program += section('AppleARMBacklight.cpp', 'uint32_t gLidSavedLevel;', 'bool gRuntimeReady;')
 program += section('UkeSleep.cpp', 'extern "C" bool uke_sleep_power_is_blanked', 'extern "C" void uke_sleep_probe')
 program += section('ButtonProbe.cpp', 'bool gIgnorePowerUntilRelease;', 'uint64_t nowMs()')
@@ -97,7 +99,26 @@ int main() {
     assert(edge(2, 3050) == 2 && !edge(0, 3100) && active == 4);
     rootAvailable = false;
     assert(edge(2, 3200) == 2 && !edge(0, 3250) && active == 4);
-    puts("PASS power button idle wake, frame gate, sleep/cancel, PON suppression, HID and lid");
+    rootAvailable = true;
+    gWakeAt = 0;
+    uint8_t packet[WN8030_TOUCHPAD_REPORT]{};
+    Wn8030Frame f{}; f.report = packet; f.kind = Wn8030Keyboard; f.length = WN8030_KEYBOARD_REPORT;
+    auto input = [&] { if (coverActivity(f, packet)) uke_keyboard_wake_idle_display(); };
+    input(); assert(active == 4);
+    packet[3] = 4;
+    lid = true; input(); lid = false;
+    gSleepActive = true; input(); gSleepActive = false;
+    gPowerSleepRequested = true; input(); gPowerSleepRequested = false;
+    native_legacy_panel_off = 0; input(); native_legacy_panel_off = 1;
+    assert(active == 4 && !gWakeAt);
+    input(); assert(active == 5 && deferWakeBrightness(&timer));
+    ++now; input(); assert(active == 5 && gWakeAt == now-1);
+    counters[10] += 2; assert(!deferWakeBrightness(&timer));
+    f.kind = Wn8030Touchpad; f.length = sizeof(packet);
+    input(); assert(active == 5);
+    packet[8] = 1; input(); assert(active == 6 && gWakeAt);
+    assert(sleepNow == 1 && claims == 2 && cancels == 2 && !gPowerCancelWake);
+    puts("PASS keyboard, touchpad, power button idle wake, frame gate, sleep/cancel, PON suppression, HID and lid");
 }
 '''
 with tempfile.TemporaryDirectory() as work:

@@ -90,7 +90,7 @@ constexpr uint32_t kCtlStart            = 0x001cu;
 constexpr uint32_t kCtlLayerExt0        = 0x0040u;
 constexpr uint32_t kCtlLayerExt1        = 0x0070u;
 constexpr uint32_t kCtlLayerExt2        = 0x00a0u;
-constexpr uint32_t kCtlLayerExt3        = 0x00b0u;
+constexpr uint32_t kCtlLayerExt4        = 0x00b8u;
 constexpr uint32_t kCtlFetchPipeActive  = 0x00fcu;
 constexpr uint32_t kCtlDsppFlushBase    = 0x013cu;
 

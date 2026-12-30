@@ -11,6 +11,9 @@ namespace {
 
 using namespace native_dpu;
 
+static_assert(kBackendAbiVersion == 1 && kCapDefaultMultiLayer == (1ull << 12));
+static_assert(kCapCursorFlush == (1ull << 18) && sizeof(LayerDesc) == 144 && offsetof(LayerDesc,surface) == 104);
+
 void testFetchLayout()
 {
     LayerDesc a[2]{};

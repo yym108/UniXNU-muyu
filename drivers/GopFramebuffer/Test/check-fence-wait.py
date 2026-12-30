@@ -13,9 +13,10 @@ methods = []
 for start, end, keep in [('    bool autoDfpsEnabled()', '    // Pure-VFP', ''),
                          ('    bool getRefreshAttributes(', '    // A swap the client submitted', ''),
                          ('    void disarmFenceWatch()', '    IOTimerEventSource *fenceTimer=', ''),
+                         ('    static constexpr unsigned kValidationCapacity=', '    uint64_t traceId(', ''),
                          ('    bool gpuWrote(', '    static void fenceFired(', ''),
                          ('    void fenceTick(', '    void flipStagedNow()', ''),
-                         ('    void pollBootLatch()', '    void latchTick()', ''),
+                         ('    void pollBootLatch()', '    bool pollPair()', ''),
                          ('    bool are_timings_enabled()', '\n    }\n#endif', '\n    }')]:
     at = text.index(start)
     methods.append(text[at:text.index(end, at)].replace(' override', '') + keep)
@@ -116,18 +117,17 @@ struct Display : IOMobileFramebufferLegacy {
     int8_t autoDfpsEnabledCached = -1;
     unsigned activeRefreshHz() { return 120; }
     struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; uint64_t used, physical, midPhysical, lastPhysical, bindingSerial; uint32_t pages; };
-    uint64_t fenceBindingSerial = 0;
+    uint64_t fenceBindingSerial = 0, fenceFirst=0, fenceMiddle=0, fenceLast=0;
     struct E1Snapshot { bool valid; uint32_t globalTarget, surfTarget[2]; uint64_t startUs, surfReadyUs, globalReadyUs; uint16_t flags; uint32_t fenceWaitUs; };
     struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };
-    const OriginalLegacySwapRequest *fenceFor = nullptr, *gpuRequest = nullptr, *latchRequest = nullptr, *validated[8] = {};
-    uint64_t validatedAt[8] = {}, validatedAtMach[8] = {}, traceRequestIds[8] = {};
+    const OriginalLegacySwapRequest *fenceFor = nullptr, *gpuRequest = nullptr, *latchRequest = nullptr;
     uint32_t fenceTarget = 0, fenceTarget1 = 0, lastFenceWaitUs = 0;
     uint64_t fenceSince = 0, vsyncPllAnchor = 0, measuredPeriod = 0, lastConfirmedLatchAbs = 0, pendingSwapTime = 0;
     int pendingSlot = -1;
     bool fenceCaptured = false, fenceSlow = false, traceGpuComplete = false, gpuRetired = false, transferred = false;
     bool gopSurfaceFence = false, gopFenceIrq = false, e1HaveSurf = false, fenceWatchArmed = false;
-    bool cursorSuspended = false;
-    void resetCursor() {}
+
+    bool pairMode = false; void cancelPair(bool) {}
     bool phase1 = false, latchCoarseWake = false, timedKickDeferred = false, hasBackendLayout = false;
     bool directOn = true, directBoot = true, backendActive = true;
     const NativeDpuBackendOps *bootLatchBackend = nullptr;
@@ -136,7 +136,7 @@ struct Display : IOMobileFramebufferLegacy {
     uint64_t e1StartUs = 0, e1SurfReadyUs = 0, e1GlobalReadyUs = 0;
     uint16_t e1Flags = 0;
     E1Snapshot pendingE1 = {};
-    Taken takenSwaps[8] = {};
+    Taken takenSwaps[native_display::kValidationCapacity] = {};
     native_timed_present::PeriodEstimator periodEst = {};
     native_display::ScanReturn scanReturn;
     native_display::SnapshotPin snapshotPin;
@@ -148,7 +148,7 @@ struct Display : IOMobileFramebufferLegacy {
     const OriginalLegacySwapRequest *stagedRequest = nullptr;
     DirectSlot slot{};
     void advanceStagedFence() { stagedReady = gpuWrote(stagedRequest, &slot); }
-    void kickSwapQueue() { assert(false); }
+    void kickSwapQueue() { assert(pairMode); }
     void clearStaged() {}
     uint64_t traceId(const OriginalLegacySwapRequest *) { return 1; }
     void stat(unsigned) {}
@@ -186,13 +186,15 @@ int main() {
 
     // Dual-ring consumer (native_adreno_both_rings_fences): waits until BOTH ring 0 and ring 1 retire.
     queryBoth = bothRingsFn;
+    d.pairMode = true; query(true, 100, 100); bothKnown = false;
+    assert(!d.gpuWrote(&b) && !d.fenceCaptured);
     bothKnown = true; qR0Sub = 10; qR0Hw = 9; qR1Sub = 20; qR1Hw = 19;
     assert(!d.gpuWrote(&b) && d.fenceTarget == 10 && d.fenceTarget1 == 20);
     qR0Hw = 10; qR1Hw = 19; // ring 0 done, ring 1 still pending -> not ready!
     assert(!d.gpuWrote(&b));
     qR0Hw = 10; qR1Hw = 20; // both rings done -> ready!
     assert(d.gpuWrote(&b) && d.traceGpuComplete);
-    queryBoth = nullptr;
+    queryBoth = nullptr; d.pairMode = false;
 
     static NativeAdrenoSurfaceFenceInfo surface{};
     surface.global_submitted = 44; surface.global_retired = 40;
@@ -234,7 +236,51 @@ int main() {
     assert(native_legacy_fence_hist[4] == 1 && native_legacy_fence_hist[5] == 1);
     pipeline.fenceTick(true);
     assert(native_legacy_e1_stats[12] == 1 && pipeline.passed == 2);
-    querySurf = nullptr; noteDisplayWait = nullptr;
+    noteDisplayWait = nullptr;
+
+    // Old cursor path: an unrelated ring stays busy for 184 ms, so every
+    // 12 ms poll expires pending. The same workload with a wired source
+    // key and no matching writer should not arm a watch at all.
+    Display cursor;
+    cursor.pairMode=cursor.gopSurfaceFence=cursor.gopFenceIrq=true;
+    cursor.fenceWakeSource=&cursor;
+    queryBoth=bothRingsFn;qR0Sub=50;qR0Hw=49;qR1Sub=qR1Hw=48;
+    armWatch=[](uint32_t r0,uint32_t r1,uint32_t,bool precise){
+        assert(precise && r0==50 && (r1==48 || !r1));++arms;
+    };
+    const auto expired=native_legacy_e1_stats[13],pending=native_legacy_e1_stats[14];
+    assert(!cursor.gpuWrote(&a));
+    for(unsigned i=0;i<15;++i){
+        clockNow+=12000000;cursor.fenceTick(false);
+        assert(!cursor.gpuWrote(&a));
+    }
+    clockNow+=4455000;qR0Hw=50;
+    assert(cursor.gpuWrote(&a) && cursor.lastFenceWaitUs==184455);
+    assert(native_legacy_e1_stats[13]==expired+15 && native_legacy_e1_stats[14]==pending+15);
+    qR0Hw=49;
+    auto &src=cursor.slot;src.physical=0x20000000;src.bindingSerial=src.physical;
+    surface={};surface.global_submitted=50;surface.global_retired=49;
+    surface.ring_done[0]=49;surface.ring_done[1]=48;
+    const unsigned oldArms=arms;
+    for(unsigned i=0;i<1795;++i)assert(cursor.gpuWrote(&b,&src));
+    assert(!cursor.timer.delay && arms==oldArms && native_legacy_e1_stats[13]==expired+15);
+    surface.surf_target[0]=50;surface.flags=2;
+    assert(!cursor.gpuWrote(&b,&src) && cursor.timer.delay==12000);
+    surface.surf_target[0]=70;surface.ring_done[0]=50;
+    assert(cursor.gpuWrote(&b,&src) && !cursor.timer.delay);
+    // Rewiring the middle page requires a fresh target even when the first
+    // page is unchanged. A contended query must never authorize the copy.
+    cursor.gopFenceIrq=false;
+    assert(!cursor.gpuWrote(&b,&src));
+    src.midPhysical=0x20002000;surface.ring_done[0]=70;surface.surf_target[0]=80;
+    assert(!cursor.gpuWrote(&b,&src) && cursor.e1SurfTarget[0]==80);
+    const auto saved=querySurf;
+    querySurf=[](uint64_t,uint64_t,uint64_t,NativeAdrenoSurfaceFenceInfo *info){info->detail_state=1;return false;};
+    assert(!cursor.gpuWrote(&b,&src) && cursor.timer.delay==200);
+    querySurf=saved;surface.ring_done[0]=80;
+    assert(cursor.gpuWrote(&b,&src));
+    querySurf=nullptr;queryBoth=nullptr;
+    std::puts("PASS: 184455 us dual-ring backlog, 1795 precise cursor queries, real writer wait");
 
     // A return to the boot framebuffer has no swap request. Poll only the
     // backend that accepted it, and stop on confirmation or timeout.
@@ -262,18 +308,18 @@ int main() {
 
     // Repeated slot 470 queries must leave a pending swap intact until slot 471.
     query(true, 150, 149); assert(!d.gpuWrote(&b) && d.fenceTarget == 150);
-    d.validated[0] = &b; d.gpuRequest = &b; d.transferred = true; d.gpuRetired = true;
+    d.validated[31] = &b; d.pairRetireTime[31]=1234; d.gpuRequest = &b; d.transferred = true; d.gpuRetired = true;
     d.bootLatchBackend = &backend;
     const IOMobileFramebufferLegacy &display = d;
     d.latchRequest = &a; d.pendingSlot = 2;
     assert(!display.are_timings_enabled() && !display.are_timings_enabled());
     assert(!d.cleanups && !native_legacy_swap_timeouts && d.timer.delay && d.fenceFor == &b && d.fenceTarget == 150);
-    assert(d.latchRequest == &a && d.pendingSlot == 2 && d.validated[0] == &b && d.gpuRequest == &b && d.transferred);
+    assert(d.latchRequest == &a && d.pendingSlot == 2 && d.validated[31] == &b && d.gpuRequest == &b && d.transferred);
     d.clear_up_swap_queue_gated();
     assert(d.cleanups == 1 && native_legacy_swap_timeouts == 1 && !d.latchRequest && d.pendingSlot == -1);
     assert(!d.timer.delay && !d.fenceFor && !d.fenceCaptured && !d.fenceTarget1);
     assert(!d.bootLatchBackend);
-    assert(!d.validated[0] && !d.gpuRequest && !d.transferred && !d.gpuRetired && !d.traceGpuComplete);
+    assert(!d.validated[31] && !d.pairRetireTime[31] && !d.gpuRequest && !d.transferred && !d.gpuRetired && !d.traceGpuComplete);
 
     // Legacy & CPU-only fallback.
     queryDetail = nullptr;

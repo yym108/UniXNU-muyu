@@ -141,10 +141,11 @@ struct PipelineDisplay {
     uint32_t ctlFlush = 0;
     unsigned flipCount = 0, directToBootCount = 0, fallbackCopyCount = 0, blankCount = 0;
 
+    static constexpr unsigned kValidationCapacity = native_display::kValidationCapacity;
     // Queue & validation
     FakeSwapRequest *queueHead = nullptr;
-    const FakeSwapRequest *validated[8] = {};
-    uint64_t validatedAtMach[8] = {};
+    const FakeSwapRequest *validated[kValidationCapacity] = {};
+    uint64_t validatedAtMach[kValidationCapacity] = {};
     std::vector<RetiredEvent> retired;
 
     // Direct slots & 3-stage pipeline
@@ -173,7 +174,7 @@ struct PipelineDisplay {
     uint32_t lastFenceWaitUs = 0, stagedFenceWaitUs = 0;
 
     // Sequence & ScanReturn
-    Taken takenSwaps[8] = {};
+    Taken takenSwaps[kValidationCapacity] = {};
     uint64_t takeSeq = 0;
     native_display::ScanReturn scanReturn;
     static inline const char scanBlank = 0;
@@ -204,7 +205,7 @@ struct PipelineDisplay {
             while (tail->next) tail = tail->next;
             tail->next = r;
         }
-        for (unsigned i = 0; i < 8; ++i) {
+        for (unsigned i = 0; i < kValidationCapacity; ++i) {
             if (!validated[i]) { validated[i] = r; validatedAtMach[i] = nowAbs; break; }
         }
     }
@@ -217,13 +218,13 @@ struct PipelineDisplay {
 
     uint64_t validatedMachAt(const FakeSwapRequest *r) const
     {
-        for (unsigned i = 0; i < 8; ++i) if (validated[i] == r) return validatedAtMach[i];
+        for (unsigned i = 0; i < kValidationCapacity; ++i) if (validated[i] == r) return validatedAtMach[i];
         return 0;
     }
 
     void removeValidated(const FakeSwapRequest *r)
     {
-        for (unsigned i = 0; i < 8; ++i)
+        for (unsigned i = 0; i < kValidationCapacity; ++i)
             if (validated[i] == r) { validated[i] = nullptr; validatedAtMach[i] = 0; }
     }
 
@@ -238,10 +239,11 @@ struct PipelineDisplay {
     {
         for (const auto &t : takenSwaps) if (t.request == r) return t.seq;
         for (auto &t : takenSwaps) if (!t.request) { t = {r, ++takeSeq}; return t.seq; }
-        takenSwaps[0] = {r, ++takeSeq};
-        return takenSwaps[0].seq;
+        return 0;
     }
-    void untake(const FakeSwapRequest *r) { for (auto &t : takenSwaps) if (t.request == r) t = {}; }
+    void untake(const FakeSwapRequest *r) {
+        for (auto &t : takenSwaps) if (t.request == r) { scanReturn.cancel(t.seq); t = {}; }
+    }
     uint64_t seqOf(const FakeSwapRequest *r) const
     {
         for (const auto &t : takenSwaps) if (r && t.request == r) return t.seq;
@@ -258,7 +260,7 @@ struct PipelineDisplay {
     {
         if (!r || seqOf(r)) return;
         const uint64_t seq = take(r);
-        scanReturn.taken(seq, page);
+        if (seq) scanReturn.taken(seq, page);
     }
 
     int scanSlotOf(const void *page) const
@@ -634,7 +636,7 @@ struct PipelineDisplay {
         for (auto &tk : takenSwaps) tk = {};
         scanReturn.reset();
         fenceFor = nullptr; fenceTarget = 0; fenceSince = 0; fenceCaptured = false;
-        for (unsigned i = 0; i < 8; ++i) { validated[i] = nullptr; validatedAtMach[i] = 0; }
+        for (unsigned i = 0; i < kValidationCapacity; ++i) { validated[i] = nullptr; validatedAtMach[i] = 0; }
         transferred = false; timedKickDeferred = false;
     }
 
@@ -647,7 +649,7 @@ struct PipelineDisplay {
         for (auto &tk : takenSwaps) tk = {};
         scanReturn.reset();
         fenceFor = nullptr; fenceTarget = 0; fenceSince = 0; fenceCaptured = false;
-        for (unsigned i = 0; i < 8; ++i) { validated[i] = nullptr; validatedAtMach[i] = 0; }
+        for (unsigned i = 0; i < kValidationCapacity; ++i) { validated[i] = nullptr; validatedAtMach[i] = 0; }
         transferred = false; timedKickDeferred = false;
         if (gpu) gpu->registerWake(nullptr, nullptr);
         fenceWakeSourceAlive = false;

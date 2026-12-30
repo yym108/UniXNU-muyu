@@ -2062,6 +2062,7 @@
     "current": 8192,
     "head": 8200,
     "tail": 8208,
+    "pre_submit_head": 8216,
     "vsync_clients": 8312,
     "width": 8624,
     "height": 8628,
@@ -2073,6 +2074,7 @@
   "request": {
     "rect0": 17,
     "rect1": 81,
+    "swap_id": 1140,
     "masks": 1144,
     "options": 1156,
     "dims": 1168,

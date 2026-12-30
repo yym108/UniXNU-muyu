@@ -10,9 +10,12 @@
 
 namespace native_display {
 
+// A displaced swap can keep its scanout record until it regains the head.
+static constexpr unsigned kValidationCapacity = 32;
+
 class ScanReturn {
 public:
-    static constexpr unsigned kTaken = 8, kBack = 8;
+    static constexpr unsigned kTaken = kValidationCapacity, kBack = 8;
     static inline const char unchanged = 0;
     static constexpr const void *kUnchanged = &unchanged;
     static constexpr const void *kUnknown = nullptr;
@@ -24,17 +27,27 @@ public:
         for (const void *&p : backPages)
             p = nullptr;
         last = nullptr;
-        nextTaken = 0;
         nextBack = 0;
     }
 
     // Swap seq was taken showing `page` on direct scanout (kUnchanged: leaves direct scanout alone).
     void taken(uint64_t seq, const void *page)
     {
-        TakenPage &slot = takenPages[nextTaken++ % kTaken];
-        slot = {seq, page};
+        // A displaced swap can outlive many younger swaps. Reuse a free
+        // entry so its page remains available to peekRetired().
+        for (TakenPage &slot : takenPages) {
+            if (slot.seq) continue;
+            slot = {seq, page};
+            break;
+        }
         if (page != kUnchanged)
             forget(page);
+    }
+
+    void cancel(uint64_t seq)
+    {
+        for (TakenPage &slot : takenPages)
+            if (slot.seq == seq) slot = {};
     }
 
     // Swap seq retired: returns the page it hands back to Core Animation, or nullptr.
@@ -101,7 +114,7 @@ private:
     TakenPage takenPages[kTaken] = {};
     const void *backPages[kBack] = {};
     const void *last = nullptr;
-    unsigned nextTaken = 0, nextBack = 0;
+    unsigned nextBack = 0;
 };
 
 }  // namespace native_display

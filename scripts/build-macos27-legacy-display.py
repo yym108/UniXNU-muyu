@@ -137,6 +137,20 @@ public:
   const OriginalLegacySwapRequest *request=nullptr;
   memcpy(&request,reinterpret_cast<const unsigned char *>(this)+{D['head']},sizeof(request));return request;
  }}
+ // 26C5035r assigns the swap ID and links the pre-submit queue at 0xac2968c.
+ // The gated submission at 0xac2b314 moves the request to the pending queue.
+ const OriginalLegacySwapRequest *preSubmitRequest() const {{
+  const OriginalLegacySwapRequest *request=nullptr;
+  memcpy(&request,reinterpret_cast<const unsigned char *>(this)+{D['pre_submit_head']},sizeof(request));return request;
+ }}
+ const OriginalLegacySwapRequest *currentSwapRequest() const {{
+  const OriginalLegacySwapRequest *request=nullptr;
+  memcpy(&request,reinterpret_cast<const unsigned char *>(this)+{D['current']},sizeof(request));return request;
+ }}
+ static uint32_t familySwapId(const OriginalLegacySwapRequest *request) {{
+  uint32_t id=0;
+  memcpy(&id,reinterpret_cast<const unsigned char *>(request)+{R['swap_id']},sizeof(id));return id;
+ }}
  // Ported from UniXNU-sheng@09c206b (build-gop-legacy-display-27.py): GopFramebuffer 96c1834 walks
  // the pending tail queue, and the link is the request's next field, not a vtable slot.
  const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *request) const {{
