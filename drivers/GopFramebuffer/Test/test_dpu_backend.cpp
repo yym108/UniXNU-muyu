@@ -145,6 +145,16 @@ void testBackendOpsValidation()
                        kCapSmmuLeafAudit | kCapDynamicRefresh | kCapVfpDcs;
     ops.name = "test-dpu";
     assert(nativeDpuBackendOpsValid(&ops));
+    ops.structSize = offsetof(NativeDpuBackendOps,presentWithBackground);
+    assert(nativeDpuBackendOpsValid(&ops) && !nativeDpuBackendHasV2(&ops));
+    ops.defaultMaxLayers=4;
+    assert(nativeDpuBackendDefaultLayers(&ops)==1);
+    ops.abiVersion=2;
+    assert(!nativeDpuBackendOpsValid(&ops));
+    ops.structSize=sizeof(ops);
+    assert(nativeDpuBackendHasV2(&ops) && nativeDpuBackendDefaultLayers(&ops)==4);
+    ++ops.structSize;
+    assert(!nativeDpuBackendOpsValid(&ops));
     ops.abiVersion = 99;
     assert(!nativeDpuBackendOpsValid(&ops));
 }

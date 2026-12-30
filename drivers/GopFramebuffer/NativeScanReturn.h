@@ -26,6 +26,7 @@ public:
             slot = {};
         for (const void *&p : backPages)
             p = nullptr;
+        for (auto &item : planes) item = {};
         last = nullptr;
         nextBack = 0;
     }
@@ -44,8 +45,36 @@ public:
             forget(page);
     }
 
+    // Compute old minus new in hardware submission order. Family retirement
+    // may be reordered by a priority prepend. A subsequent take supersedes
+    // any outstanding return of the same backing (including layer moves).
+    void takePlanes(uint64_t seq, const void *const (&old)[4], const void *const (&fresh)[4]) {
+        if (!seq) return;
+        PlaneReturn *free = nullptr;
+        for (auto &item : planes) {
+            if (!item.seq) { free = &item; continue; }
+            for (auto &p : item.pages) for (auto q : fresh) if (p == q) p = nullptr;
+        }
+        if (!free) return;
+        free->seq = seq;
+        unsigned n = 0;
+        for (auto p : old) {
+            bool keep = !p;
+            for (auto q : fresh) keep |= p == q;
+            for (auto q : free->pages) keep |= p == q;
+            if (!keep) free->pages[n++] = p;
+        }
+    }
+    template<class Return> void retirePlanes(uint64_t seq, Return giveBack) {
+        for (auto &item : planes) if (seq && item.seq == seq) {
+            for (auto p : item.pages) if (p) giveBack(p);
+            item = {};
+        }
+    }
+
     void cancel(uint64_t seq)
     {
+        for (auto &item : planes) if (item.seq == seq) item = {};
         for (TakenPage &slot : takenPages)
             if (slot.seq == seq) slot = {};
     }
@@ -99,6 +128,7 @@ public:
     }
 
 private:
+    struct PlaneReturn { uint64_t seq; const void *pages[4]; } planes[kTaken]{};
     struct TakenPage {
         uint64_t seq = 0;
         const void *page = nullptr;

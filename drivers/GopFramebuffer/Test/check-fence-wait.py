@@ -14,7 +14,7 @@ for start, end, keep in [('    bool autoDfpsEnabled()', '    // Pure-VFP', ''),
                          ('    bool getRefreshAttributes(', '    // A swap the client submitted', ''),
                          ('    void disarmFenceWatch()', '    IOTimerEventSource *fenceTimer=', ''),
                          ('    static constexpr unsigned kValidationCapacity=', '    uint64_t traceId(', ''),
-                         ('    bool gpuWrote(', '    static void fenceFired(', ''),
+                         ('    uint64_t fenceMappings[4]', '    static void fenceFired(', ''),
                          ('    void fenceTick(', '    void flipStagedNow()', ''),
                          ('    void pollBootLatch()', '    bool pollPair()', ''),
                          ('    bool are_timings_enabled()', '\n    }\n#endif', '\n    }')]:
@@ -23,10 +23,19 @@ for start, end, keep in [('    bool autoDfpsEnabled()', '    // Pure-VFP', ''),
 
 harness = r'''
 #include <cassert>
+#include <initializer_list>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include "NativeDpuBackend.h"
+#include "../Adreno740/NativeAdrenoScanoutSync.h"
+static unsigned FenceStatus, queryStatus=1, issued=0, retired=0;
+static void planeStat(unsigned,unsigned) {}
+extern "C" bool native_adreno_surface_fences(const NativeAdrenoScanoutSurface *keys,unsigned n,
+    unsigned *target,unsigned *done,unsigned *status) {
+    assert(n==4 && keys[3].last==33 && keys[2].mapping==3);
+    *target=issued;*done=retired;*status=queryStatus;return queryStatus==1;
+}
 #include "NativeTimedPresent.h"
 #include "NativeScanReturn.h"
 #include "NativeSnapshotPin.h"
@@ -194,6 +203,18 @@ int main() {
     assert(!d.gpuWrote(&b));
     qR0Hw = 10; qR1Hw = 20; // both rings done -> ready!
     assert(d.gpuWrote(&b) && d.traceGpuComplete);
+    Display ml;
+    ml.pairMode=true;
+    native_dpu::SurfaceKey keys[4]{};
+    for(unsigned i=0;i<4;++i)keys[i]={10+i,20+i,30+i,0x10000000u+(i<<25),4,1+i};
+    auto wait=[&](){return ml.gpuWrote(&a,nullptr,nullptr,keys,4);};
+    issued=123;retired=122;assert(!wait() && ml.fenceTarget==123);
+    for(unsigned status:{3u,8u}) {queryStatus=status;retired=123;assert(!wait());}
+    queryStatus=1;issued=200;assert(wait()); // captured target survives polls
+    assert(!wait());keys[0].mappingSerial=99;issued=250;retired=200;
+    assert(!wait() && ml.fenceTarget==250);
+    queryStatus=9;assert(!wait());qR1Hw=19;assert(!wait());qR1Hw=20;assert(wait());
+    std::puts("PASS: four physical keys, captured targets, lock contention, recovery, remap and alias fallback");
     queryBoth = nullptr; d.pairMode = false;
 
     static NativeAdrenoSurfaceFenceInfo surface{};

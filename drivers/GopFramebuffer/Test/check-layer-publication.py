@@ -33,6 +33,7 @@ static bool PE_parse_boot_argn(const char *key,unsigned *out,size_t) {
 }
 static volatile uint32_t native_ufs_dpu_state=0x80000002;
 static void native_ufs_dpu_map() {}
+static void native_adreno_surface_fences() {}
 static void uke_ufs_dpu_map_external() {}
 static void uke_dpu9_pair_backing() {}
 static unsigned uke_dpu9_pair_flush() {return 3;}
@@ -117,6 +118,26 @@ int main(){
     assert(d.limit()==1 && reserved==d.dict.at("IOMFBNumLayers") && !d.flags.count("CursorPlane"));
     gDpuBackendOps=&ops;d.publishInitialLayerProperties();assert(d.limit()==1 && !d.flags.count("IOMFBDisableFlip"));
     Display e;e.failKey="IOMFBScalingLimits";e.publishInitialLayerProperties();assert(e.limit()==1 && e.downgraded);
+    args.erase("hc");ops.abiVersion=2;ops.internalSlotMask=255;ops.defaultMaxLayers=4;
+    ops.capabilities|=kCapDedicatedCursor|kCapOpaqueRgbBase;
+    ops.reserveScanout=[](void *,const SurfaceKey *,unsigned){};
+    ops.frameCounter=[](void *){return 0u;};
+    ops.scanoutBusy=[](void *,uint64_t){return false;};
+    ops.activeScanoutKeys=[](void *,SurfaceKey *,unsigned){return 0u;};
+    ops.presentWithBackground=[](void *,const LayerDesc *,unsigned,unsigned,bool,uint64_t *){return true;};
+    assert(Display().backendLayerCount()==1);
+    for(unsigned n=1;n<=5;++n) {
+        args["dpu-layers"]=n;
+        Display v;v.publishInitialLayerProperties();assert(v.limit()==(n>4?1:n));
+        if(n>=2 && n<=4){
+            assert(v.v2Layers && v.flags["CursorPlane"]==(n==4?3:1));
+            assert(v.flags.count("IOMFBSupportsGPLite")==unsigned(n==4));
+            v.downgradeAndHold(5);v.publishInitialLayerProperties();assert(v.limit()==1);
+        }
+    }
+    args["dpu-layers"]=4;ops.internalSlotMask=127;assert(Display().backendLayerCount()==1);
+    ops.internalSlotMask=255;ops.capabilities&=~kCapDedicatedCursor;assert(Display().backendLayerCount()==1);
+    args["dpu-layers"]=3;ops.reserveScanout=nullptr;assert(Display().backendLayerCount()==1);
     puts("PASS early publication, preflight exclusions, immutable reservation, allocation failures and sticky rollback");
 }
 '''

@@ -325,17 +325,19 @@ extern "C" volatile uint32_t native_ufs_dpu_smmu[24];
 extern "C" volatile uint32_t native_ufs_dpu_state;
 extern "C" volatile uint32_t native_ufs_dpu_check[8];
 // The display bank's stage 1 table: L1, then L2 for the first GiB, then one L3 table per 2 MiB of a slot.
-// The four panel slots are the built-in display; the six external slots are opt-in (uke-dp-ext-buffers) for
+// The eight panel slots are the built-in display; the six external slots are opt-in (uke-dp-ext-buffers) for
 // a second output and follow the panel range. Ported from the same-device mainline's dual-display DPU work.
-constexpr uint32_t kDpuWindow = 0x10000000U, kDpuPanelSlots = 4, kDpuExternalSlots = 6;
+constexpr uint32_t kDpuWindow = 0x10000000U, kDpuPanelSlots = 8, kDpuExternalSlots = 6;
 constexpr uint32_t kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;
-static_assert(kDpuWindow + (kDpuPanelSlots + kDpuExternalSlots + 1) * kDpuSlotBytes <= (1U << 30));
+// Physical slot 14 is the last possible cursor. Leave 15 unmapped for WB.
+static_assert(kDpuWindow + (kDpuPanelSlots + kDpuExternalSlots + 2) * kDpuSlotBytes <= (1U << 30));
 static uint64_t *gDpuTables;
 static uintptr_t gDpuCb;
 static IOLock *gDpuLock;
 static uintptr_t gDpuLiveCb;
 static unsigned gDpuSlots, gDpuExternalCount;
 static bool gDpuCursor;
+static bool gDpuMapped[kDpuPanelSlots];
 // FSR fault bits (TF .. UUT, SS, MULTI); 0x600 is the format field.
 constexpr uint32_t kDpuFaults = 0xc00001feU;
 static void dpuClean (const void *start, size_t length)
@@ -2259,14 +2261,35 @@ static uint32_t mapDpuSlot (unsigned slot, const uint64_t *pages, unsigned count
   uint64_t *l3 = gDpuTables + 1024 + static_cast<size_t> (slot) * kDpuSlotTables * 512;
   const uint64_t attrs = (1ULL << 10) | (1ULL << 6);
   IOLockLock (gDpuLock);
-  for (unsigned i = 0; i < kDpuSlotTables * 512; ++i) l3[i] = i < count ? (pages[i] | attrs | 3) : 0;
+  for (unsigned i = 0; i < kDpuSlotTables * 512; ++i)
+    __atomic_store_n (l3 + i, i < count ? (pages[i] | attrs | 3) : 0, __ATOMIC_RELEASE);
   dpuClean (l3, kDpuSlotTables * 4096);
   const bool synced = dpuTlbFlush (gDpuCb);
+  if (slot < kDpuPanelSlots) __atomic_store_n (&gDpuMapped[slot], synced && count, __ATOMIC_RELEASE);
   IOLockUnlock (gDpuLock);
   return synced ? kDpuWindow + slot * kDpuSlotBytes : 0;
 }
 
-// Panel slots 0..3, the ABI GopFramebuffer's startDirect() already uses.
+// An Adreno writer may outlive its snapshot of the active keys. Serialize
+// its leaf walk with eviction, without holding the backend key lock.
+extern "C" bool native_ufs_dpu_audit_begin (void)
+{
+  if (!gDpuLock) return false;
+  IOLockLock (gDpuLock);
+  return true;
+}
+extern "C" void native_ufs_dpu_audit_end (void) { IOLockUnlock (gDpuLock); }
+
+// Tables are permanent. Only GOP may evict, after the key leaves all busy sets.
+extern "C" const uint64_t *native_adreno_scanout_leaves (uint32_t iova)
+{
+  const uint32_t offset = iova - kDpuWindow, slot = offset / kDpuSlotBytes;
+  if (offset % kDpuSlotBytes || slot >= kDpuPanelSlots ||
+      !__atomic_load_n (&gDpuMapped[slot], __ATOMIC_ACQUIRE)) return nullptr;
+  return gDpuTables + 1024 + slot * kDpuSlotTables * 512;
+}
+
+// Panel slots 0..7, independent of the external API.
 extern "C" uint32_t native_ufs_dpu_map (unsigned slot, const uint64_t *pages, unsigned count)
 {
   return slot < kDpuPanelSlots ? mapDpuSlot (slot, pages, count) : 0;

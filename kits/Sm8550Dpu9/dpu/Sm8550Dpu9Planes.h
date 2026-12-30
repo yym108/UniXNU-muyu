@@ -382,6 +382,37 @@ struct Plan {
     bool usesMr;
 };
 
+// SM8635 has only VIG0/1 and DMA0..4. Reserve the VIG pair for the
+// opaque desktop. Each visible upper slice needs a distinct solo DMA.
+inline bool allocateMuyu(const bool active[kMaxLayers], const Geometry geom[kMaxLayers], Plan &plan) {
+    plan = {};
+    unsigned stage = 5;
+    for (unsigned i = 0; i < kMaxLayers; ++i) {
+        if (!active[i]) continue;
+        const auto &g = geom[i];
+        plan.activeMask |= 1u << i;
+        for (unsigned side = 0; side < 2; ++side) {
+            const unsigned left = side * 1600, right = left + 1600;
+            const unsigned x = g.dx < left ? left : g.dx;
+            const unsigned end = g.dx + g.dw > right ? right : g.dx + g.dw;
+            if (x >= end) continue;
+            unsigned pipe = side;
+            if (i) {
+                const unsigned order[] = {4+side, 6+side, 8, 5-side, 7-side};
+                for (unsigned candidate : order)
+                    if (!(plan.pipeMask & (1u << candidate))) { pipe = candidate; break; }
+                if (pipe == side) return false;
+                plan.usesDma45 |= pipe == 8;
+            }
+            plan.pipeMask |= 1u << pipe;
+            plan.items[plan.count++] = {uint8_t(pipe),0,uint8_t(i),uint8_t(side),uint8_t(stage),
+                kSolo,uint16_t(x),uint16_t(end),uint16_t(g.dy),uint16_t(g.dy+g.dh)};
+        }
+        ++stage;
+    }
+    return true;
+}
+
 struct LayerCaps {
     bool mrEligible; // linear, unscaled, non-YUV, single-plane RGB, no FP16
 };

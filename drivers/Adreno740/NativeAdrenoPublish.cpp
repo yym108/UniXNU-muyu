@@ -1234,6 +1234,8 @@ extern "C" uint32_t native_adreno_recovery_epoch(void)
 {
     return (g.published && g.submit)?g.submit->recoveryEpoch():0u;
 }
+extern "C" bool native_ufs_dpu_audit_begin(void) __attribute__((weak_import));
+extern "C" void native_ufs_dpu_audit_end(void) __attribute__((weak_import));
 extern "C" uint64_t native_adreno_scanout_writer(const NativeAdrenoMemory &memory,uint64_t offset,uint64_t bytes)
 {
     if(!memory.spanCount())return 0;
@@ -1242,7 +1244,15 @@ extern "C" uint64_t native_adreno_scanout_writer(const NativeAdrenoMemory &memor
     if(!g.submit)return 0;
     NativeAdrenoScanoutSurface active[8]{};
     const unsigned n=native_adreno_scanout_keys(active,8u);
-    for(unsigned i=0;i<n && i<8u;++i) {
+    if(!n)return 0;
+    // Serialize leaf access with the UFS mapper. Re-sample after taking its
+    // lock in case a prior generation was retired and the slot reused.
+    struct Audit {
+        bool locked=&native_ufs_dpu_audit_begin && &native_ufs_dpu_audit_end && native_ufs_dpu_audit_begin();
+        ~Audit(){if(locked)native_ufs_dpu_audit_end();}
+    } audit;
+    const unsigned current=audit.locked?native_adreno_scanout_keys(active,8u):n;
+    for(unsigned i=0;i<current && i<8u;++i) {
         const auto &k=active[i];
         if(g.submit->scanoutProofCached(k.mapping))continue;
         const uint64_t *ptes=native_adreno_scanout_leaves(k.iova);
@@ -1271,6 +1281,7 @@ extern "C" bool native_adreno_surface_fences(const NativeAdrenoScanoutSurface *k
             const auto &k=keys[i];
             if(!k.first || !k.middle || !k.last) {*status=6u;break;}
             const uint64_t *ptes=native_adreno_scanout_leaves(k.iova);
+            if(!ptes && k.mapping){*status=10u;break;}
             if(ptes) {
                 const auto overlap=g.submit->auditScanoutPages(k,ptes);
                 if(overlap!=NativeAdrenoScanoutDisjoint && overlap!=NativeAdrenoScanoutCached) {

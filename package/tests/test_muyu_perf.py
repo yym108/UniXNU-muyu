@@ -27,15 +27,17 @@ static bool PE_parse_boot_argn(const char *name, unsigned *out, size_t) {
     if(it==args.end())return false;
     *out=it->second;return true;
 }
-constexpr unsigned kDpuPanelSlots=4,kDpuExternalSlots=6;
-static unsigned gDpuExternalCount;
-static bool gDpuCursor;
-static unsigned mapDpuSlot(unsigned index,const uint64_t *,unsigned){return index;}
+#include "NativeScanReturn.h"
+#include "NativeDpuBackend.h"
+using IOLock=int;
+void IOLockLock(int *){} void IOLockUnlock(int *){}
+void dpuClean(void *,size_t){} bool dpuTlbFlush(uintptr_t){return true;}
+''' + section(ufs,'constexpr uint32_t kDpuWindow','// FSR fault bits') + r'''
 unsigned slotCount(){
 ''' + section(ufs, '  unsigned allocateExternal = 0;', '  const size_t bytes = (2 + slots') + r'''
-    return slots;
+    gDpuSlots=slots;return slots;
 }
-''' + section(ufs, 'extern "C" uint32_t uke_ufs_dpu_map_external', 'extern "C" int native_ufs_part_find') + section(
+''' + section(ufs, 'static uint32_t mapDpuSlot ', 'extern "C" int native_ufs_part_find') + section(
     display, '    static bool hwCursorWanted()', '    bool startCursor()') + section(
     gpu, 'unsigned bootArg(', 'volatile uint32_t gMetalStage') + r'''
 void checkTails(unsigned boost,unsigned frame,unsigned idle,unsigned gpuBoost){
@@ -57,17 +59,44 @@ int main(){
     checkTails(1200,400,80,55);
     args.clear();
     assert(1018+sizeof(" hc=1")-1==1023);
+    static uint64_t tables[1024+15*8192],pages[8192];
+    gDpuTables=tables;
+    for(unsigned i=0;i<8192;++i)pages[i]=0x900000000ull+i*4096ull;
     for(unsigned mode=0; mode<=3; ++mode)for(unsigned dp=0;dp<=1;++dp)for(unsigned hc=0;hc<=1;++hc){
         args={{"dpu-scanout",mode},{"uke-dp-ext-buffers",dp},{"hc",hc}};
         const bool enabled=mode==2 && hc;
-        assert(slotCount()==4+6*dp+enabled && hwCursorWanted()==bool(hc));
-        for(unsigned i=0;i<6;++i)assert(uke_ufs_dpu_map_external(i,nullptr,0)==(dp?4+i:0));
-        assert(uke_ufs_dpu_map_external(6,nullptr,0)==(enabled?4+6*dp:0));
-        assert(!uke_ufs_dpu_map_external(6,nullptr,513) && !uke_ufs_dpu_map_external(7,nullptr,0));
+        assert(slotCount()==8+6*dp+enabled && hwCursorWanted()==bool(hc));
+        for(unsigned i=0;i<8;++i){
+            const unsigned io=0x10000000+i*0x02000000;
+            assert(native_ufs_dpu_map(i,pages,8192)==io);
+            assert(native_adreno_scanout_leaves(io)==tables+1024+i*8192);
+            assert(!native_adreno_scanout_leaves(io+4096));
+        }
+        assert(!native_ufs_dpu_map(8,pages,1) && !native_ufs_dpu_map(7,pages,8193));
+        for(unsigned i=0;i<6;++i)assert(uke_ufs_dpu_map_external(i,pages,1)==(dp?0x20000000+i*0x02000000:0));
+        assert(uke_ufs_dpu_map_external(6,pages,512)==(enabled?0x20000000+0xc000000*dp:0));
+        assert(!uke_ufs_dpu_map_external(6,pages,513) && !uke_ufs_dpu_map_external(7,pages,1));
+        assert(!native_adreno_scanout_leaves(0x20000000));
+        native_dpu::SurfaceKey key{pages[0],pages[4096],pages[8191],0x1e000000,8192,1};
+        assert(native_dpu::checkSurfacePages(key,native_adreno_scanout_leaves(key.iova),
+            [](uint64_t){return native_dpu::PageProof::Disjoint;})==native_dpu::PageProof::Disjoint);
+        assert(native_ufs_dpu_map(7,nullptr,0)==key.iova && !native_adreno_scanout_leaves(key.iova));
     }
-    args={{"dpu-scanout",2}}; assert(!hwCursorWanted() && slotCount()==4);
-    args["dpu-hw-cursor"]=1; assert(hwCursorWanted() && slotCount()==5);
-    args["hc"]=0; assert(!hwCursorWanted() && slotCount()==4);
+    native_display::ScanReturn tracker;
+    const void *shown[]={pages,pages+1,pages+2,pages+3};
+    const void *fresh[]={pages+4,pages+5,pages+6,pages+7};
+    unsigned returned=0;
+    auto giveBack=[&](const void *p){assert(p==shown[returned++]);};
+    tracker.takePlanes(1,shown,fresh);
+    tracker.retirePlanes(2,giveBack);assert(!returned);
+    tracker.retirePlanes(1,giveBack);tracker.retirePlanes(1,giveBack);assert(returned==4);
+    const void *partial[]={pages+7,pages+4,pages,pages+4};
+    tracker.takePlanes(2,fresh,partial);
+    tracker.takePlanes(3,partial,fresh); // priority prepend reacquires both removed pages
+    tracker.retirePlanes(2,giveBack);assert(returned==4);
+    args={{"dpu-scanout",2}}; assert(!hwCursorWanted() && slotCount()==8);
+    args["dpu-hw-cursor"]=1; assert(hwCursorWanted() && slotCount()==9);
+    args["hc"]=0; assert(!hwCursorWanted() && slotCount()==8);
     args["hc"]=1;args["uke-dp-dpu"]=1;assert(!hwCursorWanted());
     puts("PASS: cursor gate, slot isolation, CPU/GPU boost defaults and overrides");
 }
@@ -75,6 +104,6 @@ int main(){
 
 with tempfile.TemporaryDirectory() as tmp:
     binary = Path(tmp) / 'muyu-perf'
-    subprocess.run(['clang++', '-std=c++17', '-fsanitize=address,undefined', '-xc++', '-', '-o', str(binary)],
+    subprocess.run(['clang++', '-I', str(root/'drivers/GopFramebuffer'), '-std=c++17', '-fsanitize=address,undefined', '-xc++', '-', '-o', str(binary)],
                    input=program, text=True, check=True)
     subprocess.run([binary], check=True)

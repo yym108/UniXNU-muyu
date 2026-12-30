@@ -70,7 +70,7 @@ struct ProofCache {
     }
 };
 
-constexpr unsigned kMaxSlotPages = 16384u;
+constexpr unsigned kMaxSlotPages = 8192u;
 
 struct PageIndex {
     static constexpr unsigned mask = 32768u - 1u;

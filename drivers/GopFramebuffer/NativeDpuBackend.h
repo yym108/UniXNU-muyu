@@ -13,7 +13,7 @@ namespace native_dpu {
 
 static constexpr uint32_t kBackendAbiVersion = 1U;
 static constexpr uint32_t kMaxLayers = 4U;
-static constexpr uint32_t kMaxSlotPages = 16384U; // 64 MiB at 4 KiB SMMU leaves
+static constexpr uint32_t kMaxSlotPages = 8192U; // 32 MiB at 4 KiB SMMU leaves
 
 // Pixel format FourCCs handled by enhanced DPU backends.
 static constexpr uint32_t kFmtBgra8 = 0x42475241U;   // 'BGRA'
@@ -177,6 +177,7 @@ static_assert(sizeof(LayerDesc)==144 && offsetof(LayerDesc,surface)==104, "arm64
 // Same-layout fast-flip signature: when matches() returns true, pipe routing, QSEED4 scaler,
 // CSC, and blend stages can be reused and only source addresses / CTL flush updated.
 struct FetchLayout {
+    uint32_t background = 0xff000000u;
     bool active[kMaxLayers] = {};
     uint32_t stride[kMaxLayers] = {};
     uint32_t format[kMaxLayers] = {};
@@ -185,9 +186,10 @@ struct FetchLayout {
     UbwcInfo ubwc[kMaxLayers] = {};
     VideoInfo video[kMaxLayers] = {};
 
-    static FetchLayout fromLayers(const LayerDesc *layers, uint32_t count)
+    static FetchLayout fromLayers(const LayerDesc *layers, uint32_t count, uint32_t argb = 0xff000000u)
     {
         FetchLayout fl{};
+        fl.background = argb;
         const uint32_t n = count < kMaxLayers ? count : kMaxLayers;
         for (uint32_t i = 0; i < n; ++i) {
             fl.active[i] = layers[i].active;
@@ -204,6 +206,7 @@ struct FetchLayout {
 
     bool matches(const FetchLayout &o) const
     {
+        if (background != o.background) return false;
         for (unsigned i = 0; i < kMaxLayers; ++i) {
             if (active[i] != o.active[i]) return false;
             if (!active[i]) continue;
@@ -217,7 +220,8 @@ struct FetchLayout {
                 return false;
             const auto &a = video[i], &b = o.video[i];
             if (a.enabled() != b.enabled() ||
-                (a.enabled() && (a.yPitch != b.yPitch || a.uvPitch != b.uvPitch ||
+                (a.enabled() && (a.yBase != b.yBase || a.uvBase != b.uvBase || a.bytes != b.bytes ||
+                                 a.yPitch != b.yPitch || a.uvPitch != b.uvPitch ||
                                  a.matrix != b.matrix || a.tenBit != b.tenBit ||
                                  a.fullRange != b.fullRange || a.transfer != b.transfer)))
                 return false;
@@ -378,13 +382,29 @@ struct NativeDpuBackendOps {
     bool (*setRefreshRate)(void *ctx, uint32_t hz);
     uint32_t (*getRefreshRate)(void *ctx);
     bool (*scheduleVfpDcs)(void *ctx, const uint8_t *packet, uint32_t length, uint32_t flags);
+
+    // ABI 2 tail. The v1 array stride and prefix remain unchanged.
+    bool (*presentWithBackground)(void *, const native_dpu::LayerDesc *, uint32_t, uint32_t, bool, uint64_t *);
+    uint32_t (*frameCounter)(void *);
+    void (*reserveScanout)(void *, const native_dpu::SurfaceKey *, uint32_t);
+    uint32_t internalSlotMask, defaultMaxLayers;
 };
+
+inline bool nativeDpuBackendHasV2(const NativeDpuBackendOps *ops)
+{
+    return ops && ops->abiVersion == 2 && ops->structSize == sizeof(*ops);
+}
 
 inline bool nativeDpuBackendOpsValid(const NativeDpuBackendOps *ops)
 {
-    return ops != nullptr &&
-           ops->abiVersion == native_dpu::kBackendAbiVersion &&
-           ops->structSize == sizeof(NativeDpuBackendOps);
+    return nativeDpuBackendHasV2(ops) || (ops && ops->abiVersion == native_dpu::kBackendAbiVersion &&
+        (ops->structSize == offsetof(NativeDpuBackendOps, presentWithBackground) || ops->structSize == sizeof(*ops)));
+}
+
+inline unsigned nativeDpuBackendDefaultLayers(const NativeDpuBackendOps *ops)
+{
+    if (!nativeDpuBackendHasV2(ops) || !ops->defaultMaxLayers) return 1;
+    return ops->defaultMaxLayers > native_dpu::kMaxLayers ? native_dpu::kMaxLayers : ops->defaultMaxLayers;
 }
 
 extern "C" {

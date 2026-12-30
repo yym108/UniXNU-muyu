@@ -124,7 +124,7 @@ int main() {
     assert(ops->present(ops->context, layers, 2u, true, &hint));
     assert(gDpu9.fastFlips == 1u && gDpu9.fullPrograms == 1u);
     assert(!ops->pollLatched(ops->context, &confirm));
-    assert(ops->activeScanoutKeys(ops->context, live, 4u) == 2u && live[0].first == prior);
+    assert(ops->activeScanoutKeys(ops->context, live, 4u) == 3u && live[0].first == prior);
     assert(ops->scanoutBusy(ops->context, prior));
     assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
     assert(releaseCalls == 0u);
@@ -331,9 +331,9 @@ int main() {
         assert(gDpu9.splitKnown && gDpu9.sourceSplit == split);
         assert(uke_dpu9_pair_backing(2,&layers[0].surface));
         auto &c = layers[1];
-        c.stride = 256; c.iova = 0x18100000;
+        c.stride = 256; c.iova = 0x20100000;
         c.surface = fixtureKey(0x980000000ull,c.iova,256);
-        assert(uke_dpu9_pair_backing(5,&c.surface));
+        assert(uke_dpu9_pair_backing(9,&c.surface));
         auto submit = [&](uint32_t mask) {
             unsigned before = mock.flushes;
             assert(ops->present(ops->context,layers,2,true,&hint));

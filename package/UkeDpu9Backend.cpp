@@ -3,8 +3,8 @@
 //
 // Registers with GopFramebuffer's NativeDpuBackend.h interface and uses the shared
 // SM8550 DPU 9.0 kit (Sm8550Dpu9Catalog/Planes/Color/Sync.h) to provide:
-//   - 2-LM / 2-pipe (3200x2136, 1600 px/LM)
-//   - Linear composition with solo VIG0/1 and DMA0/1
+//   - 2-LM / 7-pipe (3200x2136, 1600 px/LM)
+//   - Linear composition with solo VIG0/1 and DMA0..4
 //   - QSEED4 v3.2 scaling, NV12/P010 CSC10, 10-bit l10r, FP16 RGhA
 //   - UBWC 4.0 (MDSS+0x58 readback + FDT highest_bank_bit) and per-pipe error counters
 //   - Same-layout FetchLayout fast-flip (address + CTL_FLUSH only)
@@ -231,9 +231,14 @@ struct Dpu9State {
     sm8550_dpu9::ScanoutWaitCoordinator waitCoord{}, latchedCoord{};
     sm8550_dpu9::DeferredFenceQuery deferredFence{};
 
-    // Serialized by the display gate. Four panel mappings and two prepared
+    // Serialized by the display gate. Eight panel mappings and two prepared
     // halves of external slot 6. These are independent of the UBWC registry.
-    native_dpu::SurfaceKey backing[6]{};
+    native_dpu::SurfaceKey backing[10]{};
+    native_dpu::SurfaceKey preparing[4]{};
+    uint32_t preparingCount = 0;
+    uint32_t frameStart[2]{};
+    bool checkFrames = false, frameReset = false, explicitLayers = false;
+    native_dpu::SurfaceKey lastByLayer[4]{};
     bool splitKnown = false, sourceSplit = false, pairLayout = false, linearOnly = false;
     uint32_t fetchConfig = 0, qosCtrl = 0;
     bool started = false;
@@ -271,6 +276,43 @@ struct Dpu9State {
 };
 
 Dpu9State gDpu9;
+#ifdef SHENG_DPU9_HOST_TEST
+IOLock hostKeyLock;
+IOLock *keyLock = &hostKeyLock;
+#else
+IOLock *keyLock = nullptr;
+#endif
+
+// Lock order is registry -> keys. Never call back into Adreno while locked.
+static void dpu9ReserveScanout(void *ctx, const native_dpu::SurfaceKey *keys, uint32_t count) {
+    auto *st = static_cast<Dpu9State *>(ctx);
+    if (!st || !keyLock || count > 4 || (count && !keys)) return;
+    IOLockLock(keyLock);
+    const bool dropped = st->preparingCount && !count;
+    for (unsigned i = 0; i < count; ++i) st->preparing[i] = keys[i];
+    st->preparingCount = count;
+    IOLockUnlock(keyLock);
+#ifndef SHENG_DPU9_HOST_TEST
+    if (!&native_dpu_scanout_released) return;
+#endif
+    if (dropped) native_dpu_scanout_released();
+}
+
+static bool readFrames(const Dpu9State &st, uint32_t pair[2]) {
+    if (!st.started || !st.io.rdMdp) return false;
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto base = i ? sm8550_dpu9::kIntf2Base : sm8550_dpu9::kIntf1Base;
+        if (!(st.io.rdMdp(st.io.cookie,base) & 1u)) return false;
+        pair[i] = st.io.rdMdp(st.io.cookie,base+0xac);
+    }
+    return true;
+}
+
+static uint32_t dpu9FrameCounter(void *ctx) {
+    uint32_t pair[2];
+    if (!ctx || !readFrames(*static_cast<Dpu9State *>(ctx),pair)) return 0;
+    return int32_t(pair[1]-pair[0]) >= 0 ? pair[0] : pair[1];
+}
 
 static void convertLayers(const native_dpu::LayerDesc *layers, uint32_t count,
                           bool active[sm8550_dpu9::kMaxLayers],
@@ -303,8 +345,9 @@ static void convertLayers(const native_dpu::LayerDesc *layers, uint32_t count,
 // particular, an address somewhere in the external window is insufficient.
 static bool validBacking(const Dpu9State &st, const native_dpu::LayerDesc &l, unsigned layer) {
     const auto &k = l.surface;
+    if (st.explicitLayers && !k.mappingSerial) return false;
     if (!k.first || !k.middle || !k.last || !k.pages || k.pages > 8192 || k.iova != l.iova) return false;
-    for (unsigned i = 0; i < (layer ? 6u : 4u); ++i) {
+    for (unsigned i = 0; i < (layer == 1 && !st.explicitLayers ? 10u : 8u); ++i) {
         const auto &b = st.backing[i];
         if (b.iova == k.iova && b.pages == k.pages && b.first == k.first && b.middle == k.middle &&
             b.last == k.last && b.mappingSerial == k.mappingSerial) return true;
@@ -312,11 +355,13 @@ static bool validBacking(const Dpu9State &st, const native_dpu::LayerDesc &l, un
     return false;
 }
 
-static bool planPair(const Dpu9State &st, const native_dpu::LayerDesc *layers, sm8550_dpu9::rm::Plan &plan) {
-    if (!st.splitKnown || !layers[0].active ||
-        !(layers[0].geom == native_dpu::Geometry{0,0,3200,2136,0,0,3200,2136})) return false;
-    plan = {};
-    for (unsigned i = 0; i < 2; ++i) {
+static bool planPair(const Dpu9State &st, const native_dpu::LayerDesc *layers, unsigned count,
+                     sm8550_dpu9::rm::Plan &plan, bool query) {
+    if (!st.splitKnown || (!layers[0].active && !st.explicitLayers) ||
+        (layers[0].active && !(layers[0].geom == native_dpu::Geometry{0,0,3200,2136,0,0,3200,2136}))) return false;
+    bool active[4]{};
+    sm8550_dpu9::Geometry geom[4]{};
+    for (unsigned i = 0; i < count; ++i) {
         const auto &l = layers[i];
         if (l.cursorMask || l.cursorFlush || l.ubwc.active || l.video.enabled()) return false;
         if (!l.active) continue;
@@ -325,27 +370,23 @@ static bool planPair(const Dpu9State &st, const native_dpu::LayerDesc *layers, s
             uint64_t(g.sy)+g.sh > 16384 || uint64_t(g.dx)+g.dw > 3200 || uint64_t(g.dy)+g.dh > 2136 ||
             (l.stride & 3) || l.stride > 65535 || (uint64_t(g.sx)+g.sw)*4 > l.stride ||
             (uint64_t(g.sy)+g.sh)*l.stride > uint64_t(l.surface.pages)*4096 ||
-            !validBacking(st,l,i)) return false;
-        plan.activeMask |= 1u << i;
-        for (unsigned side = 0; side < 2; ++side) {
-            const unsigned left = side*1600, right = left+1600;
-            const unsigned x = g.dx < left ? left : g.dx;
-            const unsigned end = g.dx+g.dw > right ? right : g.dx+g.dw;
-            if (x >= end) continue;
-            const unsigned pipe = (i ? sm8550_dpu9::kVigCount : 0u) + side;
-            plan.pipeMask |= 1u << pipe;
-            plan.items[plan.count++] = {uint8_t(pipe),0,uint8_t(i),uint8_t(side),uint8_t(5+i),
-                sm8550_dpu9::rm::kSolo,uint16_t(x),uint16_t(end),uint16_t(g.dy),uint16_t(g.dy+g.dh)};
-        }
+            !l.surface.pages || l.surface.pages > native_dpu::kMaxSlotPages) return false;
+        // Unmapped requests carry only a page budget during validateSwap.
+        const bool estimate = query && st.explicitLayers && !l.iova && !l.surface.iova &&
+                              !l.surface.first && !l.surface.mappingSerial;
+        if (!estimate && !validBacking(st,l,i)) return false;
+        if (i && !layers[0].active) return false;
+        active[i] = true;
+        geom[i] = {g.sx,g.sy,g.sw,g.sh,g.dx,g.dy,g.dw,g.dh};
     }
-    return true;
+    return sm8550_dpu9::rm::allocateMuyu(active,geom,plan);
 }
 
 static bool validateAndPlan(const Dpu9State &st, const native_dpu::LayerDesc *layers, uint32_t count,
-                            sm8550_dpu9::rm::Plan &plan) {
-    if (!layers || !count || count > 2) return false;
-    if (count == 2) return planPair(st,layers,plan);
-    if (!layers[0].active) return false;
+                            sm8550_dpu9::rm::Plan &plan, bool query = false) {
+    if (!layers || !count || count > (st.explicitLayers ? 4u : 2u)) return false;
+    if (count >= 2) return planPair(st,layers,count,plan,query);
+    if (!layers[0].active || (st.explicitLayers && layers[0].video.enabled())) return false;
     bool active[sm8550_dpu9::kMaxLayers];
     sm8550_dpu9::Geometry geom[sm8550_dpu9::kMaxLayers];
     sm8550_dpu9::Video video[sm8550_dpu9::kMaxLayers];
@@ -520,24 +561,34 @@ static void programPipeFull(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
 }
 
 static void programCtl0Mixers(Dpu9State &st, const sm8550_dpu9::rm::Plan &plan, bool blank,
-                              uint32_t cursorMask = 0, uint32_t cursorFlush = 0) {
+                              uint32_t cursorMask = 0, uint32_t cursorFlush = 0, uint32_t argb = 0xff000000u) {
     const uint32_t ctl = sm8550_dpu9::ctlBase(0u);
     uint32_t fetchActive = 0u;
     uint32_t flushMask = kCtlFlushLm0 | kCtlFlushLm1 | cursorFlush;
     if (st.pairLayout || blank || cursorMask || cursorFlush) flushMask |= kCtlFlushCtl;
     if (st.pairLayout && st.hasLayout) {
         // Include pipes detached by hide, seam exit, or blank.
-        for (unsigned i = 0; i < st.lastPlan.count; ++i)
-            flushMask |= sm8550_dpu9::rm::ctlFlushBit(st.lastPlan.items[i].pipe);
+        for (unsigned i = 0; i < st.lastPlan.count; ++i) {
+            const unsigned pipe = st.lastPlan.items[i].pipe;
+            flushMask |= sm8550_dpu9::rm::ctlFlushBit(pipe);
+            if (st.explicitLayers && (blank || !(plan.pipeMask & (1u << pipe)))) {
+                const auto base = sm8550_dpu9::ssppBase(pipe);
+                st.io.wrMdp(st.io.cookie, base + kSsppMultirectOp, 0);
+                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc0Addr, 0);
+            }
+        }
     }
 
     for (unsigned s = 0; s < st.topo.mixers; ++s) {
         uint32_t ext[5] = {};
         if (st.pairLayout || cursorMask || cursorFlush || blank) ext[0] = 1u << 24;
-        // Always keep Layer Mixer border color pure black so format/pipe transitions never flash white.
         const uint32_t lm = sm8550_dpu9::lmBase(s);
-        st.io.wrMdp(st.io.cookie, lm + sm8550_dpu9::kLmBorderColor0, 0u);
-        st.io.wrMdp(st.io.cookie, lm + sm8550_dpu9::kLmBorderColor1, 0u);
+        auto expand = [](uint32_t c) { c &= 255; return (c << 4) | (c >> 4); };
+        const bool color = !blank && (argb & 0xffffffu);
+        st.io.wrMdp(st.io.cookie, lm + sm8550_dpu9::kLmBorderColor0,
+                     color ? expand(argb >> 8) | (expand(argb) << 16) : 0);
+        st.io.wrMdp(st.io.cookie, lm + sm8550_dpu9::kLmBorderColor1,
+                     color ? expand(argb >> 16) | (expand(argb >> 24) << 16) : 0);
         if (st.pairLayout && !blank) {
             for (unsigned j = 0; j <= 10; ++j) {
                 const uint32_t op = lm + 0x20 + 0x18*j;
@@ -577,7 +628,7 @@ static void programCtl0Mixers(Dpu9State &st, const sm8550_dpu9::rm::Plan &plan, 
 
 static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     auto *st = static_cast<Dpu9State *>(ctx);
-    if (!st || st->pendingFlushMask || st->liveKeyCount) return false;
+    if (!st || st->pendingFlushMask || st->preparingCount || st->liveKeyCount) return false;
     if (!width) width = kShengPanelWidth;
     if (!height) height = kShengPanelHeight;
     const uint8_t mixers = (width >= 2048u && (width % 2u) == 0u) ? 2u : 1u;
@@ -685,7 +736,7 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
 
 static void dpu9Stop(void *ctx) {
     auto *st = static_cast<Dpu9State *>(ctx);
-    if (!st || st->pendingFlushMask || (st->pairLayout && st->liveKeyCount)) return;
+    if (!st || st->pendingFlushMask || st->preparingCount || (st->pairLayout && st->liveKeyCount)) return;
     st->started = false;
     st->hasLayout = false;
     __atomic_store_n(&st->ubwcReady, false, __ATOMIC_RELEASE);
@@ -695,8 +746,9 @@ static void dpu9Stop(void *ctx) {
         st->waitCoord.setLiveSlot(i, 0u);
         st->latchedCoord.setLiveSlot(i, 0u);
     }
-    st->liveKeyCount = 0u;
-    st->stagedKeyCount = 0u;
+    IOLockLock(keyLock);
+    st->liveKeyCount = st->stagedKeyCount = 0;
+    IOLockUnlock(keyLock);
 #ifndef SHENG_DPU9_HOST_TEST
     if (st->io.cookie == &gKernelMmio) {
         gKernelMmio.unmapAll();
@@ -709,12 +761,12 @@ static bool dpu9CanScanout(void *ctx, const native_dpu::LayerDesc *layers, uint3
     auto *st = static_cast<const Dpu9State *>(ctx);
     if (!st || !st->started) return false;
     sm8550_dpu9::rm::Plan plan{};
-    return validateAndPlan(*st, layers, layerCount, plan);
+    return validateAndPlan(*st, layers, layerCount, plan, true);
 }
 
 static bool reserveScanout(Dpu9State &,const native_dpu::LayerDesc *,uint32_t);
 
-static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount,
+static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount, uint32_t argb,
                         bool fastFlip, uint64_t *outLatchHint) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st || !st->started) return false;
@@ -725,42 +777,58 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
     const uint32_t cursorMask = layerCount == 1 ? layers[0].cursorMask & 3u : 0u;
     const uint32_t cursorFlush = layerCount == 1 ? layers[0].cursorFlush &
         ((3u << 11) | kCtlFlushLm0 | kCtlFlushLm1 | (1u << 17)) : 0u;
-    const native_dpu::FetchLayout nextLayout = native_dpu::FetchLayout::fromLayers(layers, layerCount);
+    const native_dpu::FetchLayout nextLayout = native_dpu::FetchLayout::fromLayers(layers, layerCount, argb);
 
     sm8550_dpu9::rm::Plan plan{};
     if (st->pendingFlushMask || !validateAndPlan(*st, layers, layerCount, plan)) return false;
 
-    // Motion may reuse a slice only when the source crop on every pipe
-    // remains identical. Horizontal motion through the seam changes it.
-    const bool pair = layerCount == 2;
+    const bool pair = layerCount >= 2;
+    const unsigned cursor = layerCount == 4 ? 3 : 1;
     bool reusePlan = fastFlip && st->pairLayout == pair && st->hasLayout && !st->blanked;
     unsigned dirty = 0;
     if (reusePlan && pair) {
         auto comparable = nextLayout;
-        comparable.geom[1].dx = st->lastLayout.geom[1].dx;
-        comparable.geom[1].dy = st->lastLayout.geom[1].dy;
-        reusePlan = st->lastLayout.matches(comparable) && plan.count == st->lastPlan.count;
+        comparable.geom[cursor].dx = st->lastLayout.geom[cursor].dx;
+        comparable.geom[cursor].dy = st->lastLayout.geom[cursor].dy;
+        reusePlan = st->lastLayout.matches(comparable) && plan.count && plan.count == st->lastPlan.count;
         for (unsigned i = 0; reusePlan && i < plan.count; ++i) {
             const auto &a = plan.items[i], &prev = st->lastPlan.items[i];
             const auto &l = layers[a.layer];
-            if (a.pipe != prev.pipe || a.ox1-a.ox0 != prev.ox1-prev.ox0) reusePlan = false;
-            if (a.ox0 != prev.ox0 || a.oy0 != prev.oy0 || l.iova != st->liveKeys[a.layer].iova)
-                dirty |= 1u << a.layer;
+            const auto &old = st->lastByLayer[a.layer];
+            const bool remap = l.iova != old.iova || l.surface.mappingSerial != old.mappingSerial;
+            if (a.pipe != prev.pipe || a.slice != prev.slice || a.layer != prev.layer || a.stage != prev.stage ||
+                (!st->explicitLayers && a.ox1-a.ox0 != prev.ox1-prev.ox0) ||
+                (st->explicitLayers && remap && (a.layer || l.iova == old.iova))) reusePlan = false;
+            if (a.ox0 != prev.ox0 || a.oy0 != prev.oy0 || a.ox1 != prev.ox1 || remap ||
+                l.geom.dx != st->lastLayout.geom[a.layer].dx) dirty |= 1u << a.layer;
         }
-        // A producer can redraw in place. A successful present still needs a flush.
         if (!dirty) dirty = plan.activeMask;
     } else if (reusePlan) reusePlan = st->lastLayout.matches(nextLayout);
 
+    st->checkFrames = pair && st->explicitLayers;
+    if (st->checkFrames && !readFrames(*st,st->frameStart)) return false;
     // Validate the exact committed registration and reserve its pages in one
     // critical section. An invalidate after reservation cannot unpin this slot.
     if (!reserveScanout(*st,layers,layerCount)) return false;
 
-    st->pairLayout = layerCount == 2;
+    st->pairLayout = pair;
+    for (unsigned i = 0; i < layerCount; ++i) st->lastByLayer[i] = layers[i].surface;
     if (reusePlan) {
         uint32_t flushMask = cursorFlush;
         for (unsigned i = 0; i < plan.count; ++i) {
             const auto &a = plan.items[i];
             if (pair && !(dirty & (1u << a.layer))) continue;
+            if (pair && st->explicitLayers && a.layer == cursor) {
+                // While straddling x=1600, both the left width and the right
+                // source origin change even when right OUT_X stays fixed.
+                const auto base = sm8550_dpu9::ssppBase(a.pipe);
+                const auto &g = layers[a.layer].geom;
+                const unsigned size = (g.sh << 16) | (a.ox1-a.ox0);
+                st->io.wrMdp(st->io.cookie,base+sm8550_dpu9::kSsppSrcXy,(g.sy << 16) | (g.sx+a.ox0-g.dx));
+                st->io.wrMdp(st->io.cookie,base+sm8550_dpu9::kSsppSrcSize,size);
+                st->io.wrMdp(st->io.cookie,base+sm8550_dpu9::kSsppOutSize,size);
+                for (unsigned ext=0x108; ext<=0x128; ext+=0x10) st->io.wrMdp(st->io.cookie,base+ext,size);
+            }
             if (pair && (a.ox0 != st->lastPlan.items[i].ox0 || a.oy0 != st->lastPlan.items[i].oy0)) {
                 const unsigned x = st->sourceSplit ? a.ox0 : a.ox0 - a.slice*st->topo.sliceWidth();
                 st->io.wrMdp(st->io.cookie, sm8550_dpu9::ssppBase(a.pipe) + sm8550_dpu9::kSsppOutXy,
@@ -781,7 +849,7 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
             const auto &a = plan.items[i];
             programPipeFull(*st, a, layers[a.layer]);
         }
-        programCtl0Mixers(*st, plan, false, cursorMask, cursorFlush);
+        programCtl0Mixers(*st, plan, false, cursorMask, cursorFlush, argb);
         st->lastPlan = plan;
         st->lastLayout = nextLayout;
         st->hasLayout = true;
@@ -811,16 +879,25 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
     return true;
 }
 
+static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t count,
+                        bool fast, uint64_t *hint) {
+    return dpu9PresentWithBackground(ctx,layers,count,0xff000000u,fast,hint);
+}
+
 static bool dpu9Blank(void *ctx, bool blankOn) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st || !st->started) return false;
     if (st->pendingFlushMask) return false;
     if (blankOn) {
+        st->checkFrames = st->pairLayout && st->explicitLayers;
+        if (st->checkFrames && !readFrames(*st,st->frameStart)) return false;
         programCtl0Mixers(*st, st->lastPlan, true);
         st->blanked = true;
         // Keep the old frame busy until the blank flush actually latches.
         for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) st->waitCoord.setLiveSlot(i, 0u);
+        IOLockLock(keyLock);
         st->stagedKeyCount = 0u;
+        IOLockUnlock(keyLock);
         syncUbwcDiag();
     } else {
         st->blanked = false;
@@ -839,7 +916,22 @@ static bool dpu9PollLatched(void *ctx, uint64_t *outConfirmAbs) {
         return false;
     }
 
+    if (st->checkFrames) {
+        __atomic_store_n(&uke_dpu9_planes[2],0u,__ATOMIC_RELAXED);
+        uint32_t now[2];
+        if (st->frameReset || !readFrames(*st,now)) return false;
+        bool advanced = true;
+        for (unsigned i=0; i<2; ++i) {
+            const unsigned elapsed = now[i]-st->frameStart[i];
+            // A reset can catch up to the old count later. Once observed,
+            // quarantine both generations even if the other link was stalled.
+            if (elapsed > 1024) st->frameReset = true;
+            advanced &= elapsed != 0;
+        }
+        if (!advanced || st->frameReset) return false;
+    }
     st->pendingFlushMask = 0u;
+    IOLockLock(keyLock);
     for (uint32_t i = 0; i < st->stagedKeyCount; ++i) st->liveKeys[i] = st->stagedKeys[i];
     st->liveKeyCount = st->stagedKeyCount;
     // Use the same keys as present(), including its fallback to the layer IOVA.
@@ -850,6 +942,8 @@ static bool dpu9PollLatched(void *ctx, uint64_t *outConfirmAbs) {
         if (oldKey && !st->waitCoord.scanoutBusy(oldKey)) retired = true;
         st->latchedCoord.setLiveSlot(i, __atomic_load_n(&st->waitCoord.liveKeys[i], __ATOMIC_ACQUIRE));
     }
+    st->stagedKeyCount = 0;
+    IOLockUnlock(keyLock);
     ++st->latches;
     if (outConfirmAbs && st->io.nowAbs) *outConfirmAbs = st->io.nowAbs(st->io.cookie);
     syncUbwcDiag();
@@ -866,7 +960,12 @@ static bool dpu9PollLatched(void *ctx, uint64_t *outConfirmAbs) {
 
 static bool dpu9ScanoutBusy(void *ctx, uint64_t surfaceKey) {
     auto *st = static_cast<const Dpu9State *>(ctx);
-    return st && (st->waitCoord.scanoutBusy(surfaceKey) || st->latchedCoord.scanoutBusy(surfaceKey));
+    if (!st || !surfaceKey || !keyLock) return false;
+    IOLockLock(keyLock);
+    bool busy = st->waitCoord.scanoutBusy(surfaceKey) || st->latchedCoord.scanoutBusy(surfaceKey);
+    for (unsigned i=0; i<st->preparingCount; ++i) busy |= st->preparing[i].first == surfaceKey;
+    IOLockUnlock(keyLock);
+    return busy;
 }
 
 static void dpu9ScanoutReleased(void *ctx) {
@@ -877,8 +976,20 @@ static void dpu9ScanoutReleased(void *ctx) {
 static uint32_t dpu9ActiveScanoutKeys(void *ctx, native_dpu::SurfaceKey *outKeys, uint32_t maxKeys) {
     auto *st = static_cast<const Dpu9State *>(ctx);
     if (!st || !outKeys || !maxKeys) return 0u;
-    const uint32_t n = st->liveKeyCount < maxKeys ? st->liveKeyCount : maxKeys;
-    for (uint32_t i = 0; i < n; ++i) outKeys[i] = st->liveKeys[i];
+    uint32_t n = 0;
+    auto append = [&](const native_dpu::SurfaceKey *keys, unsigned count) {
+        for (unsigned i=0; i<count && n<maxKeys; ++i) {
+            unsigned j=0;
+            while (j<n && (outKeys[j].iova != keys[i].iova ||
+                           outKeys[j].mappingSerial != keys[i].mappingSerial)) ++j;
+            if (j==n) outKeys[n++] = keys[i];
+        }
+    };
+    IOLockLock(keyLock);
+    append(st->liveKeys,st->liveKeyCount);
+    append(st->stagedKeys,st->stagedKeyCount);
+    append(st->preparing,st->preparingCount);
+    IOLockUnlock(keyLock);
     return n;
 }
 
@@ -911,13 +1022,12 @@ static bool dpu9ScheduleVfpDcs(void *ctx, const uint8_t *packet, uint32_t length
     return true;
 }
 
-const NativeDpuBackendOps gShengDpu9Ops = {
-    native_dpu::kBackendAbiVersion,
+NativeDpuBackendOps gShengDpu9Ops = {
+    2u,
     sizeof(NativeDpuBackendOps),
     native_dpu::kCapMultiLayer |
-        native_dpu::kCapSmartDma |
-        native_dpu::kCapQseed4 |
-        native_dpu::kCapYuvNv12P010 |
+        native_dpu::kCapOpaqueRgbBase | native_dpu::kCapDedicatedCursor |
+        native_dpu::kCapWakeCounters | native_dpu::kCapCursorPosition |
         native_dpu::kCap10BitL10r |
         native_dpu::kCapFp16Rgha |
         native_dpu::kCapUbwcDirect |
@@ -943,6 +1053,8 @@ const NativeDpuBackendOps gShengDpu9Ops = {
     dpu9SetRefreshRate,
     dpu9GetRefreshRate,
     dpu9ScheduleVfpDcs,
+    dpu9PresentWithBackground, dpu9FrameCounter, dpu9ReserveScanout,
+    0xffu, 1u, // fixed up once at probe, before registration
 };
 
 } // namespace
@@ -953,6 +1065,7 @@ const NativeDpuBackendOps gShengDpu9Ops = {
 namespace {
 constexpr unsigned kUbwcMaxEntries = 64u;
 constexpr unsigned kScanoutMaxSlots = 8u;
+static_assert(kScanoutMaxSlots == 2*native_dpu::kMaxLayers);
 
 struct UbwcRegistryEntry {
     uint64_t physical = 0u;
@@ -1016,6 +1129,7 @@ static bool reserveScanout(Dpu9State &state,const native_dpu::LayerDesc *layers,
             }
         }
     }
+    IOLockLock(keyLock);
     // Track staged surface keys so pollLatched promotes them to live scanout keys.
     st->stagedKeyCount = 0u;
     for (uint32_t i = 0; i < layerCount && st->stagedKeyCount < native_dpu::kMaxLayers; ++i) {
@@ -1027,6 +1141,8 @@ static bool reserveScanout(Dpu9State &state,const native_dpu::LayerDesc *layers,
     for (uint32_t i = st->stagedKeyCount; i < native_dpu::kMaxLayers; ++i)
         st->waitCoord.setLiveSlot(i, 0u);
 
+    st->preparingCount = 0;
+    IOLockUnlock(keyLock);
     if (compressed) IOLockUnlock(gUbwcLock);
     return true;
 }
@@ -1157,17 +1273,23 @@ bool native_adreno_dpu_ubwc_ready(void) {
     return native_adreno_dpu_ubwc_mode() != 0u;
 }
 
+uint64_t native_dpu_wake_counters(const NativeDpuBackendOps *ops) {
+    uint32_t frames[2];
+    if (ops != &gShengDpu9Ops || !gDpu9.explicitLayers || !readFrames(gDpu9,frames)) return 0;
+    return (uint64_t(frames[1]) << 32) | frames[0];
+}
+
 uint32_t uke_dpu9_pair_flush(void) { return gDpu9.pendingFlushMask; }
 
 // Display-gated board hook. Keep the v1 ops and descriptor ABI unchanged.
 bool uke_dpu9_pair_backing(unsigned index, const native_dpu::SurfaceKey *key) {
-    if (index >= 6 || !gDpu9.started || !gDpu9.splitKnown) return false;
+    if (index >= 10 || !gDpu9.started || !gDpu9.splitKnown) return false;
     if (key) {
-        if (index < 4) {
+        if (index < 8) {
             if (key->iova != 0x10000000u + index*0x02000000u) return false;
         } else {
-            const uint32_t start = key->iova - (index-4)*0x100000u;
-            if (key->pages != 256 || (start != 0x18000000u && start != 0x24000000u)) return false;
+            const uint32_t start = key->iova - (index-8)*0x100000u;
+            if (key->pages != 256 || (start != 0x20000000u && start != 0x2c000000u)) return false;
         }
     }
     gDpu9.backing[index] = key ? *key : native_dpu::SurfaceKey{};
@@ -1310,6 +1432,8 @@ void uke_dpu9_backend_probe(void) {
     if (PE_parse_boot_argn("dpu9", &enabled, sizeof(enabled)) && enabled == 0u) return;
     unsigned scanout = 0u;
     if (!PE_parse_boot_argn("dpu-scanout", &scanout, sizeof(scanout)) || scanout < 2u) return;
+    if (!keyLock) keyLock = IOLockAlloc();
+    if (!keyLock) return;
     if (!gUbwcLock) gUbwcLock = IOLockAlloc();
     unsigned ubwcMode = 0u;
     unsigned optIn = 0;
@@ -1317,8 +1441,10 @@ void uke_dpu9_backend_probe(void) {
         PE_parse_boot_argn("nm735-ubwc", &optIn, sizeof(optIn)) && optIn == 1u) ubwcMode = 2u;
     unsigned hc = 0, layers = 1;
     PE_parse_boot_argn("dpu-hw-cursor", &hc, sizeof(hc));
-    PE_parse_boot_argn("hc", &hc, sizeof(hc));
-    PE_parse_boot_argn("dpu-layers", &layers, sizeof(layers));
+    const bool explicitCursor = PE_parse_boot_argn("hc", &hc, sizeof(hc));
+    const bool explicitLimit = PE_parse_boot_argn("dpu-layers", &layers, sizeof(layers));
+    gDpu9.explicitLayers = explicitLimit && layers >= 2 && layers <= 4;
+    gShengDpu9Ops.defaultMaxLayers = gDpu9.explicitLayers ? layers : (!explicitLimit && explicitCursor && hc == 1 ? 2u : 1u);
     gDpu9.linearOnly = hc == 1 || layers > 1;
     if (gDpu9.linearOnly) ubwcMode = 0;
     if (ubwcMode <= 2u) {

@@ -12,7 +12,7 @@
 namespace sm8550_dpu9 {
 
 // 4 KiB SMMU leaf descriptor audit covers up to 64 MiB per display slot.
-constexpr unsigned kMaxSlotPages = 16384u;
+constexpr unsigned kMaxSlotPages = 8192u;
 
 struct DpuSurface {
     uint64_t first, middle, last;
